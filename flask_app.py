@@ -1,1143 +1,1313 @@
-from flask import Flask, render_template_string, request, jsonify, session, redirect, url_for
-import json
-import os
-import uuid
-from datetime import datetime
+ADMIN_USER = "1892"
+ADMIN_PASS = "12348329"
+SECRET_KEY = "change-this-secret-key"
+LOGO = "https://i.postimg.cc/nzR1sLqp/inbound802808668939009025.png"
+PORT = 5000
+
+import os, json, secrets, threading, sqlite3, html, time
+from datetime import datetime, timedelta
+from flask import Flask, request, session, redirect, send_from_directory, jsonify, g, send_file
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+UP = os.path.join(BASE, "uploads")
+BK = os.path.join(BASE, "backups")
+DB = os.path.join(BASE, "iad.db")
+os.makedirs(UP, exist_ok=True)
+os.makedirs(BK, exist_ok=True)
+lock = threading.RLock()
 
 app = Flask(__name__)
-app.secret_key = 'monk_game_super_secret_key_change_in_production'
+app.secret_key = SECRET_KEY
+app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024
+app.permanent_session_lifetime = timedelta(days=3650)
 
-# Admin Credentials requested by user
-ADMIN_CREDENTIALS = {
-    "username": "1482",
-    "password": "1842111482",
-    "accountNumber": "9999999999"
+ROLES = {"admin": "แอดมิน", "director": "ผู้อำนวยการ", "vice": "รองผู้อำนวยการ", "assist": "ผู้ช่วยผู้อำนวยการ", "exec": "บริหาร", "head": "ผู้ควบคุมฝ่าย", "deputy": "รองผู้ควบคุมฝ่าย", "staff": "เจ้าหน้าที่"}
+TOP = ("admin", "director", "vice", "assist", "exec")
+DEPTS = {"adm": "ฝ่ายธุรการ", "inv": "ฝ่ายสืบสวนสอบสวนและพิจารณาคดีและคำร้อง", "lead": "ผู้ควบคุมฝ่ายและคณะบริหาร"}
+SUBS = {"case": "ฝ่ายพิจารณาคดีและคำร้อง", "inv": "ฝ่ายสืบสวนสอบสวน"}
+AST = ["สมัครเรียบร้อย", "อยู่ในขั้นตอนรอสัมภาษณ์", "อยู่ในขั้นตอนรอสอบ", "อยู่ในขั้นตอนรออบรม", "เป็นเจ้าหน้าที่แล้ว"]
+LST = ["สมัครผ่านแล้ว", "รอสัมภาษณ์", "รอสอบ", "รออบรม"]
+LEADF = ["เรซูเม่", "รายละเอียดผลงานที่เคยทำมา", "เอกสารแต่งตั้งต่างๆ", "รูปภาพการเปิดรับสมัคร"]
+CHN = {1: "ประกาศข่าวสาร", 2: "เข้าสู่ระบบต่างๆ", 3: "รายชื่ออดีตแผนกตรวจสอบภายใน", 4: "ระเบียบต่างๆ", 5: "รับสมัครฝ่ายต่างๆ", 6: "ดูสถิติผู้สมัคร", 7: "สมัครผู้ควบคุมฝ่ายและคณะบริหาร", 8: "รีวิวพนักงานหรือร้องเรียนพฤติกรรม", 9: "ข้อกฎหมาย", 10: "แจ้งขอโรลคณะบริหาร"}
+DEFSN = ["ขาดรวมพล 1", "ขาดรวมพล 2", "ขาดรวมพล 3", "ขาดรายงานตัวประจำสัปดาห์ 1", "ขาดรายงานตัวประจำสัปดาห์ 2", "ขาดรายงานตัวประจำสัปดาห์ 3", "ตักเตือน 1", "ตักเตือน 2", "ตักเตือน 3", "พักราชการ"]
+
+K = {
+    "news": dict(f=[("title", "หัวข้อ", 0), ("text", "รายละเอียด", 1)], p="top", img=1),
+    "former": dict(f=[("rank", "ยศ", 0), ("rb", "ชื่อ Roblox", 0), ("start", "วันที่ดำรงตำแหน่ง", 0), ("end", "วันที่สิ้นสุดดำรงตำแหน่ง", 0), ("reason", "เหตุผลที่ถูกปลด", 0)], p="top", img=0),
+    "rule": dict(f=[("title", "หัวข้อ", 0), ("text", "คำอธิบายระเบียบ", 1)], p="top", img=1),
+    "lawcat": dict(f=[("title", "ชื่อหมวดหมู่", 0)], p="admin", img=0),
+    "law": dict(f=[("title", "หัวข้อย่อย", 0), ("text", "รายละเอียด", 1)], p="admin", img=0),
+    "field": dict(f=[("label", "ชื่อช่องกรอก", 0), ("type", "ชนิด", 2)], p="admin", img=0),
+    "sn": dict(f=[("name", "ชื่อสถานะ", 0)], p="admin", img=0),
+    "alert": dict(f=[], p="admin", img=1),
 }
 
-DB_FILE = "database.json"
 
-def load_db():
-    if os.path.exists(DB_FILE):
+def now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def conn():
+    c = sqlite3.connect(DB)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def init():
+    with lock:
+        c = conn()
+        c.execute("create table if not exists docs(id integer primary key autoincrement, kind text, dept text, data text, ts text)")
+        c.commit()
+        c.close()
+    if not rows("sn"):
+        for n in DEFSN:
+            add("sn", {"name": n})
+
+
+def add(kind, data, dept=""):
+    with lock:
+        c = conn()
+        cur_ = c.execute("insert into docs(kind,dept,data,ts) values(?,?,?,?)", (kind, dept, json.dumps(data, ensure_ascii=False), now()))
+        c.commit()
+        i = cur_.lastrowid
+        c.close()
+    return i
+
+
+def pack(r):
+    d = json.loads(r["data"])
+    d["id"] = r["id"]
+    d["ts"] = r["ts"]
+    d["dept"] = r["dept"]
+    d["kind"] = r["kind"]
+    return d
+
+
+def rows(kind, dept=None, f=None):
+    sql = "select * from docs where kind=?"
+    a = [kind]
+    if dept is not None:
+        sql += " and dept=?"
+        a.append(dept)
+    with lock:
+        c = conn()
+        res = c.execute(sql + " order by id", a).fetchall()
+        c.close()
+    out = [pack(r) for r in res]
+    if f:
+        out = [d for d in out if f(d)]
+    return out
+
+
+def one(i, kind=None):
+    try:
+        i = int(i)
+    except Exception:
+        return None
+    with lock:
+        c = conn()
+        r = c.execute("select * from docs where id=?", (i,)).fetchone()
+        c.close()
+    if not r or (kind and r["kind"] != kind):
+        return None
+    return pack(r)
+
+
+def upd(i, **kw):
+    d = one(i)
+    if not d:
+        return
+    dept = kw.pop("_dept", d["dept"])
+    for k in ("id", "ts", "dept", "kind"):
+        d.pop(k, None)
+    d.update(kw)
+    with lock:
+        c = conn()
+        c.execute("update docs set data=?, dept=? where id=?", (json.dumps(d, ensure_ascii=False), dept, i))
+        c.commit()
+        c.close()
+
+
+def delete(i):
+    with lock:
+        c = conn()
+        c.execute("delete from docs where id=?", (i,))
+        c.commit()
+        c.close()
+
+
+def dump():
+    with lock:
+        c = conn()
+        res = [dict(r) for r in c.execute("select * from docs").fetchall()]
+        c.close()
+    return res
+
+
+def backup_loop():
+    while True:
         try:
-            with open(DB_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
+            fn = os.path.join(BK, "backup_" + datetime.now().strftime("%Y%m%d_%H%M") + ".json")
+            with open(fn, "w", encoding="utf-8") as f:
+                json.dump(dump(), f, ensure_ascii=False)
+            fs = sorted(os.listdir(BK))
+            for x in fs[:-72]:
+                os.remove(os.path.join(BK, x))
         except Exception:
             pass
-    
-    # Default database state
-    default_db = {
-        "users": [],
-        "transactions": [],
-        "exchangeRequests": [],
-        "settings": {
-            "exchangeEventActive": False,
-            "adminAccountNumber": ADMIN_CREDENTIALS["accountNumber"],
-            "guideText": "ยินดีต้อนรับสู่เว็บไซต์เกมสะสมแต้ม! กรุณาโอนเงินทำบุญหรือบริจาคผ่านเลขบัญชีแอดมินที่แสดงด้านบนนี้ แลกเงินสดจริงได้เดือนละ 1 ครั้ง (อัตรา 1,000 บาทในเว็บ = 1 บาทจริง)"
-        }
-    }
-    save_db(default_db)
-    return default_db
+        time.sleep(3600)
 
-def save_db(data):
-    with open(DB_FILE, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
 
-@app.route('/')
-def index():
-    return render_template_string(HTML_TEMPLATE)
+def e(x):
+    return html.escape(str(x if x is not None else ""))
 
-@app.route('/api/state', methods=['GET'])
-def get_state():
-    return jsonify(load_db())
 
-@app.route('/api/register', methods=['POST'])
-def api_register():
-    data = request.json
-    name = data.get('name', '').strip()
-    username = data.get('username', '').strip()
-    password = data.get('password', '').strip()
+def imgs(l):
+    return "".join('<a href="%s" target="_blank"><img class="th" src="%s"></a>' % (e(u), e(u)) for u in (l or []))
 
-    db = load_db()
 
-    if any(u['username'] == username for u in db['users']) or username == ADMIN_CREDENTIALS['username']:
-        return jsonify({"success": False, "message": "ชื่อผู้ใช้นี้ถูกใช้งานแล้ว กรุณาใช้ชื่ออื่น"})
-
-    # Generate unique 10-digit account number
-    import random
-    while True:
-        acc = str(random.randint(1000000000, 9999999999))
-        if acc != ADMIN_CREDENTIALS['accountNumber'] and not any(u['accountNumber'] == acc for u in db['users']):
-            break
-
-    new_user = {
-        "name": name,
-        "username": username,
-        "password": password,
-        "accountNumber": acc,
-        "balance": 0.00
-    }
-
-    db['users'].append(new_user)
-    save_db(db)
-    return jsonify({"success": True, "user": new_user})
-
-@app.route('/api/login', methods=['POST'])
-def api_login():
-    data = request.json
-    username = data.get('username', '').strip()
-    password = data.get('password', '').strip()
-
-    db = load_db()
-    user = next((u for u in db['users'] if u['username'] == username and u['password'] == password), None)
-    
-    if user:
-        return jsonify({"success": True, "user": user})
-    return jsonify({"success": False, "message": "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"})
-
-@app.route('/api/admin-login', methods=['POST'])
-def api_admin_login():
-    data = request.json
-    u = data.get('username', '').strip()
-    p = data.get('password', '').strip()
-
-    if u == ADMIN_CREDENTIALS['username'] and p == ADMIN_CREDENTIALS['password']:
-        return jsonify({"success": True})
-    return jsonify({"success": False, "message": "ชื่อหรือรหัสผู้ดูแลระบบไม่ถูกต้อง"})
-
-@app.route('/api/transaction', methods=['POST'])
-def api_transaction():
-    data = request.json
-    db = load_db()
-    
-    acc_num = data.get('accountNumber')
-    action_type = data.get('type') # REWARD, TRANSFER, EXCHANGE
-    
-    user = next((u for u in db['users'] if u['accountNumber'] == acc_num), None)
-    if not user:
-        return jsonify({"success": False, "message": "ไม่พบผู้ใช้งาน"})
-
-    if action_type == 'REWARD':
-        amount = float(data.get('amount', 0))
-        reason = data.get('reason', '')
-        user['balance'] += amount
-        db['transactions'].append({
-            "id": str(uuid.uuid4()),
-            "timestamp": int(datetime.now().timestamp() * 1000),
-            "type": "REWARD",
-            "details": reason,
-            "fromAcc": "SYSTEM",
-            "toAcc": user['accountNumber'],
-            "amount": amount
-        })
-    elif action_type == 'TRANSFER':
-        to_acc = data.get('toAcc')
-        amount = float(data.get('amount', 0))
-        reason = data.get('reason', '')
-
-        if to_acc == user['accountNumber']:
-            return jsonify({"success": False, "message": "ไม่สามารถโอนเข้าบัญชีตัวเองได้"})
-        if user['balance'] < amount:
-            return jsonify({"success": False, "message": "ยอดเงินไม่พอ"})
-
-        recipient = next((u for u in db['users'] if u['accountNumber'] == to_acc), None)
-        if not recipient and to_acc != db['settings']['adminAccountNumber']:
-            return jsonify({"success": False, "message": "ไม่พบเลขบัญชีปลายทาง"})
-
-        user['balance'] -= amount
-        if recipient:
-            recipient['balance'] += amount
-
-        db['transactions'].append({
-            "id": str(uuid.uuid4()),
-            "timestamp": int(datetime.now().timestamp() * 1000),
-            "type": "TRANSFER",
-            "details": reason,
-            "fromAcc": user['accountNumber'],
-            "toAcc": to_acc,
-            "amount": amount
-        })
-    elif action_type == 'EXCHANGE':
-        web_amount = float(data.get('webAmount', 0))
-        bank_acc = data.get('bankAccount', '')
-
-        if user['balance'] < web_amount:
-            return jsonify({"success": False, "message": "ยอดเงินไม่พอ"})
-
-        user['balance'] -= web_amount
-        db['exchangeRequests'].append({
-            "id": str(uuid.uuid4()),
-            "accountNumber": user['accountNumber'],
-            "username": user['username'],
-            "webAmount": web_amount,
-            "bankAccount": bank_acc,
-            "status": "PENDING",
-            "timestamp": int(datetime.now().timestamp() * 1000)
-        })
-
-    save_db(db)
-    return jsonify({"success": True, "user": user})
-
-@app.route('/api/admin/update-settings', methods=['POST'])
-def api_update_settings():
-    data = request.json
-    db = load_db()
-    db['settings']['exchangeEventActive'] = data.get('exchangeEventActive', False)
-    db['settings']['adminAccountNumber'] = data.get('adminAccountNumber', ADMIN_CREDENTIALS['accountNumber'])
-    db['settings']['guideText'] = data.get('guideText', '')
-    save_db(db)
-    return jsonify({"success": True})
-
-@app.route('/api/admin/delete-user', methods=['POST'])
-def api_delete_user():
-    acc = request.json.get('accountNumber')
-    db = load_db()
-    db['users'] = [u for u in db['users'] if u['accountNumber'] != acc]
-    save_db(db)
-    return jsonify({"success": True})
-
-@app.route('/api/admin/edit-user', methods=['POST'])
-def api_edit_user():
-    data = request.json
-    db = load_db()
-    user = next((u for u in db['users'] if u['accountNumber'] == data.get('originalAcc')), None)
-    if user:
-        user['name'] = data.get('name')
-        user['username'] = data.get('username')
-        user['balance'] = float(data.get('balance'))
-        save_db(db)
-        return jsonify({"success": True})
-    return jsonify({"success": False})
-
-@app.route('/api/admin/remove-req', methods=['POST'])
-def api_remove_req():
-    req_id = request.json.get('id')
-    db = load_db()
-    db['exchangeRequests'] = [r for r in db['exchangeRequests'] if r['id'] != req_id]
-    save_db(db)
-    return jsonify({"success": True})
-
-@app.route('/api/admin/delete-tx', methods=['POST'])
-def api_delete_tx():
-    tx_id = request.json.get('id')
-    db = load_db()
-    db['transactions'] = [t for t in db['transactions'] if t['id'] != tx_id]
-    save_db(db)
-    return jsonify({"success": True})
-
-HTML_TEMPLATE = """<!DOCTYPE html>
-<html lang="th" class="h-full">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ศูนย์รวมเกมสะสมแต้ม & ระบบบัญชีออนไลน์</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <link href="https://fonts.googleapis.com/css2?family=Prompt:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <style>
-        body { font-family: 'Prompt', sans-serif; }
-        @keyframes pulse-glow {
-            0%, 100% { box-shadow: 0 0 15px rgba(234, 179, 8, 0.5); }
-            50% { box-shadow: 0 0 25px rgba(234, 179, 8, 0.9); }
-        }
-        .glow-box { animation: pulse-glow 2s infinite; }
-    </style>
-</head>
-<body class="h-full bg-gradient-to-br from-slate-900 via-indigo-950 to-purple-950 text-slate-100 flex flex-col min-h-screen">
-
-    <header id="top-nav" class="hidden sticky top-0 z-50 bg-slate-900/80 backdrop-blur-md border-b border-slate-800 px-4 py-3 shadow-lg flex flex-wrap justify-between items-center gap-3">
-        <div class="flex items-center space-x-4">
-            <div class="bg-indigo-600/30 border border-indigo-500/50 px-3 py-1.5 rounded-xl flex items-center space-x-2">
-                <i class="fa-solid fa-id-card text-indigo-400"></i>
-                <div>
-                    <span class="text-xs text-slate-400 block">เลขบัญชีของคุณ</span>
-                    <span id="nav-acc-num" class="font-mono font-bold text-indigo-300 tracking-wider">----------</span>
-                </div>
-            </div>
-            <div class="bg-emerald-600/30 border border-emerald-500/50 px-3 py-1.5 rounded-xl flex items-center space-x-2">
-                <i class="fa-solid fa-wallet text-emerald-400"></i>
-                <div>
-                    <span class="text-xs text-slate-400 block">ยอดเงินในเว็บ</span>
-                    <span id="nav-balance" class="font-bold text-emerald-300 text-lg">0.00</span> <span class="text-xs text-emerald-400">บาท</span>
-                </div>
-            </div>
-        </div>
-
-        <div class="flex items-center space-x-3">
-            <button onclick="openTransferModal()" class="bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white px-4 py-2 rounded-xl text-sm font-medium shadow-md transition flex items-center space-x-2">
-                <i class="fa-solid fa-right-left"></i>
-                <span>โอนเงิน</span>
-            </button>
-            <button onclick="openExchangeModal()" id="nav-exchange-btn" class="hidden bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 text-slate-950 px-4 py-2 rounded-xl text-sm font-bold shadow-md transition flex items-center space-x-2 glow-box">
-                <i class="fa-solid fa-coins"></i>
-                <span>แลกเงินจริง</span>
-            </button>
-            <button onclick="openAdminLoginModal()" class="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white px-3 py-2 rounded-xl text-sm border border-slate-700 transition flex items-center space-x-1">
-                <i class="fa-solid fa-user-shield text-purple-400"></i>
-                <span class="hidden sm:inline">ผู้ดูแลระบบ</span>
-            </button>
-            <button onclick="logout()" class="bg-rose-600/20 hover:bg-rose-600/30 text-rose-400 border border-rose-500/30 px-3 py-2 rounded-xl text-sm transition" title="ออกจากระบบ">
-                <i class="fa-solid fa-power-off"></i>
-            </button>
-        </div>
-    </header>
-
-    <main class="flex-grow container mx-auto px-4 py-6 flex flex-col justify-center items-center">
-        
-        <!-- Auth Screen -->
-        <div id="auth-screen" class="w-full max-w-md bg-slate-800/90 border border-slate-700/80 rounded-3xl p-8 shadow-2xl backdrop-blur-xl">
-            <div class="text-center mb-8">
-                <div class="inline-flex p-3 rounded-2xl bg-indigo-600/20 border border-indigo-500/30 text-indigo-400 text-3xl mb-3">
-                    <i class="fa-solid fa-gamepad"></i>
-                </div>
-                <h1 class="text-2xl font-bold text-white tracking-wide">ศูนย์รวมเกมสะสมแต้ม</h1>
-                <p class="text-sm text-slate-400 mt-1">ระบบบัญชีออนไลน์ & แลกรางวัลสุดพิเศษ</p>
-            </div>
-
-            <div class="flex rounded-xl bg-slate-900/60 p-1 mb-6 border border-slate-700/50">
-                <button onclick="switchAuthTab('login')" id="tab-login-btn" class="flex-1 py-2.5 rounded-lg text-sm font-semibold transition bg-indigo-600 text-white shadow">เข้าสู่ระบบ</button>
-                <button onclick="switchAuthTab('register')" id="tab-reg-btn" class="flex-1 py-2.5 rounded-lg text-sm font-semibold transition text-slate-400 hover:text-white">สมัครสมาชิก</button>
-            </div>
-
-            <form id="login-form" onsubmit="handleLogin(event)" class="space-y-4">
-                <div>
-                    <label class="block text-xs font-medium text-slate-300 mb-1">ชื่อผู้ใช้ (Username)</label>
-                    <input type="text" id="login-username" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-indigo-500">
-                </div>
-                <div>
-                    <label class="block text-xs font-medium text-slate-300 mb-1">รหัสผู้ใช้ (Password)</label>
-                    <input type="password" id="login-password" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-indigo-500">
-                </div>
-                <button type="submit" class="w-full bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-semibold py-3 rounded-xl shadow-lg transition">
-                    เข้าสู่ระบบบัญชี
-                </button>
-            </form>
-
-            <form id="register-form" onsubmit="handleRegister(event)" class="space-y-4 hidden">
-                <div>
-                    <label class="block text-xs font-medium text-slate-300 mb-1">ชื่อ หรือ ราชทินนาม</label>
-                    <input type="text" id="reg-name" required placeholder="เช่น พระมหา... หรือ นาย..." class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-indigo-500">
-                </div>
-                <div>
-                    <label class="block text-xs font-medium text-slate-300 mb-1">ชื่อผู้ใช้ (Username)</label>
-                    <input type="text" id="reg-username" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-indigo-500">
-                </div>
-                <div>
-                    <label class="block text-xs font-medium text-slate-300 mb-1">รหัสผู้ใช้ (Password)</label>
-                    <input type="password" id="reg-password" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-indigo-500">
-                </div>
-                <button type="submit" class="w-full bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-semibold py-3 rounded-xl shadow-lg transition">
-                    สมัครสมาชิก (รับเลขบัญชีอัตโนมัติ)
-                </button>
-            </form>
-            
-            <div class="mt-6 text-center">
-                <button onclick="openAdminLoginModal()" class="text-xs text-indigo-400 hover:underline">
-                    <i class="fa-solid fa-user-shield mr-1"></i>เข้าสู่ระบบผู้ดูแลระบบ (Admin)
-                </button>
-            </div>
-        </div>
-
-        <!-- Dashboard View -->
-        <div id="dashboard-view" class="w-full max-w-6xl hidden space-y-6 py-4">
-            <div class="bg-gradient-to-r from-indigo-900/60 to-purple-900/60 border border-indigo-500/30 rounded-3xl p-6 shadow-xl backdrop-blur-lg flex flex-col md:flex-row justify-between items-center gap-4">
-                <div>
-                    <span class="inline-block bg-indigo-500/20 text-indigo-300 text-xs font-semibold px-3 py-1 rounded-full mb-2 border border-indigo-500/30">
-                        <i class="fa-solid fa-circle-user mr-1"></i> ยินดีต้อนรับ
-                    </span>
-                    <h2 id="welcome-title" class="text-2xl md:text-3xl font-bold text-white">คุณ...</h2>
-                    <p class="text-slate-300 text-sm mt-1">เลือกเล่นเกมด้านล่างเพื่อสะสมเงินรางวัลเข้าบัญชีของคุณได้ทันที!</p>
-                </div>
-                <div class="bg-slate-900/80 border border-slate-700/80 rounded-2xl p-4 text-left max-w-md w-full">
-                    <div class="flex items-center justify-between mb-2">
-                        <span class="text-xs font-semibold text-amber-400 flex items-center"><i class="fa-solid fa-book-open mr-1.5"></i> คู่มือและเลขบัญชีแอดมิน</span>
-                        <span id="admin-acc-display" class="font-mono text-xs text-indigo-300 bg-indigo-950 px-2 py-0.5 rounded border border-indigo-800">แอดมิน: 9999999999</span>
-                    </div>
-                    <div id="guide-text-display" class="text-xs text-slate-300 leading-relaxed max-h-20 overflow-y-auto">
-                        กำลังโหลดคู่มือการใช้งาน...
-                    </div>
-                </div>
-            </div>
-
-            <div id="exchange-banner" class="hidden bg-gradient-to-r from-amber-600/30 via-orange-600/30 to-rose-600/30 border border-amber-500/50 rounded-3xl p-6 shadow-xl backdrop-blur-lg flex flex-col sm:flex-row justify-between items-center gap-4 glow-box">
-                <div class="flex items-center space-x-4">
-                    <div class="bg-amber-500 text-slate-950 p-3.5 rounded-2xl text-2xl font-bold">
-                        <i class="fa-solid fa-award"></i>
-                    </div>
-                    <div>
-                        <span class="bg-amber-500/20 text-amber-300 text-xs font-bold px-2.5 py-0.5 rounded-full border border-amber-500/40">กิจกรรมพิเศษเดือนนี้เปิดแล้ว!</span>
-                        <h3 class="text-lg font-bold text-white mt-1">กิจกรรมแลกเงินเว็บไซต์เป็นเงินสดจริง</h3>
-                        <p class="text-xs text-slate-300">อัตราแลกเปลี่ยน: <span class="text-amber-300 font-bold">1,000 บาทในเว็บ = 1 บาทเงินสดจริง</span></p>
-                    </div>
-                </div>
-                <button onclick="openExchangeModal()" class="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-6 py-3 rounded-xl shadow-lg transition flex items-center space-x-2">
-                    <i class="fa-solid fa-coins"></i>
-                    <span>ทำรายการแลกเงิน</span>
-                </button>
-            </div>
-
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
-                <div class="bg-slate-800/80 border border-slate-700/80 rounded-3xl p-6 shadow-xl flex flex-col justify-between">
-                    <div>
-                        <div class="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-500/40 text-amber-400 flex items-center justify-center text-xl mb-4">
-                            <i class="fa-solid fa-book-quran"></i>
-                        </div>
-                        <h3 class="text-lg font-bold text-white">ตอบคำถามเกี่ยวกับพระสงฆ์</h3>
-                        <p class="text-xs text-slate-400 mt-1">ทดสอบความรู้เกี่ยวกับพระพุทธศาสนา</p>
-                        <div class="mt-3 inline-block bg-emerald-500/20 text-emerald-400 text-xs px-2.5 py-1 rounded-lg border border-emerald-500/30 font-semibold">
-                            <i class="fa-solid fa-coins mr-1"></i> ตอบถูกได้ +10 บาท
-                        </div>
-                    </div>
-                    <button onclick="startMonkQuiz()" class="mt-6 w-full bg-indigo-600 hover:bg-indigo-500 text-white font-medium py-2.5 rounded-xl transition shadow flex items-center justify-center space-x-2">
-                        <i class="fa-solid fa-play text-xs"></i> <span>เล่นเกมตอบคำถาม</span>
-                    </button>
-                </div>
-
-                <div class="bg-slate-800/80 border border-slate-700/80 rounded-3xl p-6 shadow-xl flex flex-col justify-between">
-                     <div>
-                        <div class="w-12 h-12 rounded-2xl bg-rose-500/20 border border-rose-500/40 text-rose-400 flex items-center justify-center text-xl mb-4">
-                            <i class="fa-solid fa-hand-pointer"></i>
-                        </div>
-                        <h3 class="text-lg font-bold text-white">เกมรัวนิ้วกดหน้าจอ</h3>
-                        <p class="text-xs text-slate-400 mt-1">คลิกหรือแตะหน้าจอให้ครบตามจำนวนที่กำหนด</p>
-                        <div class="mt-3 inline-block bg-emerald-500/20 text-emerald-400 text-xs px-2.5 py-1 rounded-lg border border-emerald-500/30 font-semibold">
-                            <i class="fa-solid fa-coins mr-1"></i> กดครบ 5 ครั้ง ได้ +1 บาท
-                        </div>
-                    </div>
-                    <button onclick="startClickGame()" class="mt-6 w-full bg-indigo-600 hover:bg-indigo-500 text-white font-medium py-2.5 rounded-xl transition shadow flex items-center justify-center space-x-2">
-                        <i class="fa-solid fa-play text-xs"></i> <span>เล่นเกมกดหน้าจอ</span>
-                    </button>
-                </div>
-
-                <div class="bg-slate-800/80 border border-slate-700/80 rounded-3xl p-6 shadow-xl flex flex-col justify-between">
-                    <div>
-                        <div class="w-12 h-12 rounded-2xl bg-teal-500/20 border border-teal-500/40 text-teal-400 flex items-center justify-center text-xl mb-4">
-                            <i class="fa-solid fa-camera"></i>
-                        </div>
-                        <h3 class="text-lg font-bold text-white">เกมงับผลไม้ (Webcam)</h3>
-                        <p class="text-xs text-slate-400 mt-1">เปิดกล้องหรือใช้เมาส์คลิกเก็บผลไม้</p>
-                        <div class="mt-3 inline-block bg-emerald-500/20 text-emerald-400 text-xs px-2.5 py-1 rounded-lg border border-emerald-500/30 font-semibold">
-                            <i class="fa-solid fa-coins mr-1"></i> เก็บครบ 10 ลูก ได้ +50 บาท
-                        </div>
-                    </div>
-                    <button onclick="startWebcamGame()" class="mt-6 w-full bg-indigo-600 hover:bg-indigo-500 text-white font-medium py-2.5 rounded-xl transition shadow flex items-center justify-center space-x-2">
-                        <i class="fa-solid fa-play text-xs"></i> <span>เล่นเกมเก็บผลไม้</span>
-                    </button>
-                </div>
-            </div>
-
-            <div class="bg-slate-800/80 border border-slate-700/80 rounded-3xl p-6 shadow-xl">
-                <h3 class="text-md font-bold text-white mb-4 flex items-center">
-                    <i class="fa-solid fa-clock-rotate-left mr-2 text-indigo-400"></i> ประวัติธุรกรรมล่าสุดของคุณ
-                </h3>
-                <div id="user-tx-list" class="space-y-2 max-h-48 overflow-y-auto pr-1">
-                    <p class="text-xs text-slate-500 text-center py-4">ยังไม่มีประวัติการทำรายการ</p>
-                </div>
-            </div>
-        </div>
-    </main>
-
-    <!-- Modals -->
-    <div id="quiz-modal" class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md hidden flex items-center justify-center p-4">
-        <div class="bg-slate-900 border border-slate-700 w-full max-w-lg rounded-3xl p-6 shadow-2xl relative">
-            <button onclick="closeQuizModal()" class="absolute top-4 right-4 text-slate-400 hover:text-white text-lg"><i class="fa-solid fa-xmark"></i></button>
-            <div class="text-center mb-6">
-                <span class="bg-amber-500/20 text-amber-300 text-xs font-semibold px-3 py-1 rounded-full border border-amber-500/30">ตอบคำถามพระสงฆ์ (+10 บาท/ข้อ)</span>
-                <h3 id="quiz-question-num" class="text-sm text-slate-400 mt-2">คำถาม</h3>
-                <h2 id="quiz-question-text" class="text-lg font-bold text-white mt-1">กำลังโหลด...</h2>
-            </div>
-            <div id="quiz-options" class="space-y-3"></div>
-        </div>
-    </div>
-
-    <div id="click-game-modal" class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md hidden flex items-center justify-center p-4">
-        <div class="bg-slate-900 border border-slate-700 w-full max-w-md rounded-3xl p-6 shadow-2xl text-center relative">
-            <button onclick="closeClickGameModal()" class="absolute top-4 right-4 text-slate-400 hover:text-white text-lg"><i class="fa-solid fa-xmark"></i></button>
-            <span class="bg-rose-500/20 text-rose-300 text-xs font-semibold px-3 py-1 rounded-full border border-rose-500/30">เกมรัวนิ้วกดหน้าจอ (ครบ 5 ครั้ง = +1 บาท)</span>
-            <div class="my-8">
-                <div class="text-4xl font-extrabold text-indigo-400 font-mono mb-2" id="click-count">0 / 5</div>
-            </div>
-            <button onclick="registerTap()" class="w-full bg-gradient-to-r from-rose-600 to-orange-600 text-white font-bold py-6 rounded-2xl text-xl shadow-xl active:scale-95 transition">
-                <i class="fa-solid fa-hand-pointer mr-2"></i> กดที่นี่เลย!
-            </button>
-        </div>
-    </div>
-
-    <div id="webcam-game-modal" class="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-md hidden flex items-center justify-center p-4">
-        <div class="bg-slate-900 border border-slate-700 w-full max-w-2xl rounded-3xl p-6 shadow-2xl relative flex flex-col items-center">
-            <button onclick="closeWebcamGameModal()" class="absolute top-4 right-4 text-slate-400 hover:text-white text-lg z-10"><i class="fa-solid fa-xmark"></i></button>
-            <span class="bg-teal-500/20 text-teal-300 text-xs font-semibold px-3 py-1 rounded-full border border-teal-500/30 mb-2">เกมเก็บผลไม้ (คลิกเก็บผลไม้)</span>
-            <div class="relative w-full aspect-video bg-black rounded-2xl overflow-hidden border border-slate-700 shadow-inner flex justify-center items-center">
-                <canvas id="game-canvas" class="absolute inset-0 w-full h-full cursor-pointer"></canvas>
-                <div id="game-hud" class="absolute top-3 left-3 bg-slate-900/80 px-3 py-1 rounded-lg border border-slate-700 text-xs font-mono">
-                    ผลไม้ที่เก็บได้: <span id="fruit-score" class="text-emerald-400 font-bold">0</span> / 10 ลูก
-                </div>
-            </div>
-            <div class="mt-4 flex space-x-3 w-full">
-                <button onclick="startFruitGameLoop()" id="start-fruit-btn" class="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white py-2.5 rounded-xl font-medium transition">เริ่มเกม</button>
-                <button onclick="closeWebcamGameModal()" class="px-6 bg-slate-800 text-slate-300 py-2.5 rounded-xl transition">ออก</button>
-            </div>
-        </div>
-    </div>
-
-    <div id="transfer-modal" class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md hidden flex items-center justify-center p-4">
-        <div class="bg-slate-900 border border-slate-700 w-full max-w-md rounded-3xl p-6 shadow-2xl relative">
-            <button onclick="closeTransferModal()" class="absolute top-4 right-4 text-slate-400 hover:text-white text-lg"><i class="fa-solid fa-xmark"></i></button>
-            <h3 class="text-lg font-bold text-white mb-4"><i class="fa-solid fa-right-left mr-2 text-emerald-400"></i> โอนเงินภายในระบบ</h3>
-            <form onsubmit="handleTransfer(event)" class="space-y-4">
-                <div>
-                    <label class="block text-xs font-medium text-slate-300 mb-1">เลขบัญชีผู้รับ (10 หลัก)</label>
-                    <input type="text" id="transfer-acc" required maxlength="10" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white font-mono text-sm">
-                </div>
-                <div>
-                    <label class="block text-xs font-medium text-slate-300 mb-1">จำนวนเงิน (บาท)</label>
-                    <input type="number" id="transfer-amount" required min="1" step="0.01" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm">
-                </div>
-                <div>
-                    <label class="block text-xs font-medium text-slate-300 mb-1">เหตุผลในการโอน</label>
-                    <input type="text" id="transfer-reason" required class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm">
-                </div>
-                <button type="submit" class="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-3 rounded-xl shadow transition">ยืนยันการโอนเงิน</button>
-            </form>
-        </div>
-    </div>
-
-    <div id="exchange-modal" class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md hidden flex items-center justify-center p-4">
-        <div class="bg-slate-900 border border-slate-700 w-full max-w-md rounded-3xl p-6 shadow-2xl relative">
-            <button onclick="closeExchangeModal()" class="absolute top-4 right-4 text-slate-400 hover:text-white text-lg"><i class="fa-solid fa-xmark"></i></button>
-            <h3 class="text-lg font-bold text-white mb-2"><i class="fa-solid fa-coins mr-2 text-amber-400"></i> แลกเงินเว็บไซต์เป็นเงินสดจริง</h3>
-            <p class="text-xs text-slate-400 mb-4">อัตรา: 1,000 บาทในเว็บ = 1 บาทเงินสดจริง</p>
-            <form onsubmit="handleExchangeSubmit(event)" class="space-y-4">
-                <div>
-                    <label class="block text-xs font-medium text-slate-300 mb-1">จำนวนเงินในเว็บ (ขั้นต่ำ 1,000 บาท)</label>
-                    <input type="number" id="exchange-web-amount" required min="1000" step="100" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm">
-                </div>
-                <div>
-                    <label class="block text-xs font-medium text-slate-300 mb-1">เลขบัญชีธนาคารจริงของคุณ</label>
-                    <input type="text" id="exchange-bank-acc" required class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm">
-                </div>
-                <button type="submit" class="w-full bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold py-3 rounded-xl shadow transition">ส่งคำขอแลกเงิน</button>
-            </form>
-        </div>
-    </div>
-
-    <div id="admin-login-modal" class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md hidden flex items-center justify-center p-4">
-        <div class="bg-slate-900 border border-slate-700 w-full max-w-sm rounded-3xl p-6 shadow-2xl relative">
-            <button onclick="closeAdminLoginModal()" class="absolute top-4 right-4 text-slate-400 hover:text-white text-lg"><i class="fa-solid fa-xmark"></i></button>
-            <div class="text-center mb-6">
-                <div class="inline-flex p-3 rounded-2xl bg-purple-600/20 border border-purple-500/30 text-purple-400 text-2xl mb-2">
-                    <i class="fa-solid fa-user-shield"></i>
-                </div>
-                <h3 class="text-lg font-bold text-white">เข้าสู่ระบบผู้ดูแลระบบ</h3>
-            </div>
-            <form onsubmit="handleAdminLogin(event)" class="space-y-4">
-                <div>
-                    <label class="block text-xs font-medium text-slate-300 mb-1">ชื่อแอดมิน</label>
-                    <input type="text" id="admin-user-input" required class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm">
-                </div>
-                <div>
-                    <label class="block text-xs font-medium text-slate-300 mb-1">รหัสแอดมิน</label>
-                    <input type="password" id="admin-pass-input" required class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm">
-                </div>
-                <button type="submit" class="w-full bg-purple-600 hover:bg-purple-500 text-white font-semibold py-3 rounded-xl shadow transition">เข้าสู่ระบบ Admin</button>
-            </form>
-        </div>
-    </div>
-
-    <div id="admin-dashboard-modal" class="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-md hidden flex items-center justify-center p-4">
-        <div class="bg-slate-900 border border-slate-700 w-full max-w-5xl h-[90vh] rounded-3xl shadow-2xl relative flex flex-col overflow-hidden">
-            <div class="bg-slate-800 border-b border-slate-700 px-6 py-4 flex justify-between items-center">
-                <div class="flex items-center space-x-3">
-                    <i class="fa-solid fa-screwdriver-wrench text-purple-400 text-xl"></i>
-                    <h2 class="text-lg font-bold text-white">ระบบจัดการผู้ดูแลระบบ (Admin Dashboard)</h2>
-                </div>
-                <button onclick="closeAdminDashboard()" class="text-slate-400 hover:text-white text-lg"><i class="fa-solid fa-xmark"></i></button>
-            </div>
-            <div class="flex-grow flex flex-col md:flex-row overflow-hidden">
-                <div class="w-full md:w-64 bg-slate-950/50 border-r border-slate-800 p-4 space-y-2 flex flex-row md:flex-col overflow-x-auto">
-                    <button onclick="switchAdminTab('users')" id="adm-tab-users" class="flex-1 md:flex-none text-left px-4 py-3 rounded-xl text-sm font-medium bg-purple-600 text-white transition">จัดการผู้ใช้งาน</button>
-                    <button onclick="switchAdminTab('logs')" id="adm-tab-logs" class="flex-1 md:flex-none text-left px-4 py-3 rounded-xl text-sm font-medium text-slate-400 hover:bg-slate-800 hover:text-white transition">ประวัติ/คำขอแลกเงิน</button>
-                    <button onclick="switchAdminTab('settings')" id="adm-tab-settings" class="flex-1 md:flex-none text-left px-4 py-3 rounded-xl text-sm font-medium text-slate-400 hover:bg-slate-800 hover:text-white transition">ตั้งค่ากิจกรรมและคู่มือ</button>
-                </div>
-                <div class="flex-grow p-6 overflow-y-auto">
-                    <div id="adm-pane-users" class="space-y-4">
-                        <div class="flex justify-between items-center">
-                            <h3 class="text-md font-bold text-white">รายชื่อผู้ใช้ทั้งหมด</h3>
-                            <span id="total-users-count" class="text-xs bg-slate-800 px-3 py-1 rounded-lg">0 คน</span>
-                        </div>
-                        <div class="overflow-x-auto">
-                            <table class="w-full text-left text-xs">
-                                <thead class="bg-slate-800 text-slate-400 uppercase font-semibold">
-                                    <tr><th class="p-3">เลขบัญชี</th><th class="p-3">ชื่อ</th><th class="p-3">Username</th><th class="p-3">ยอดเงิน</th><th class="p-3 text-center">จัดการ</th></tr>
-                                </thead>
-                                <tbody id="admin-users-table-body" class="divide-y divide-slate-800"></tbody>
-                            </table>
-                        </div>
-                    </div>
-                    <div id="adm-pane-logs" class="space-y-6 hidden">
-                        <div>
-                            <h3 class="text-md font-bold text-white mb-3">คำขอแลกเงินสดจริง</h3>
-                            <div id="admin-exchange-requests-list" class="space-y-2"></div>
-                        </div>
-                        <div>
-                            <h3 class="text-md font-bold text-white mb-3">ประวัติธุรกรรม</h3>
-                            <div class="overflow-x-auto">
-                                <table class="w-full text-left text-xs">
-                                    <thead class="bg-slate-800 text-slate-400 uppercase font-semibold">
-                                        <tr><th class="p-3">เวลา</th><th class="p-3">ประเภท</th><th class="p-3">รายละเอียด</th><th class="p-3 text-center">ลบ</th></tr>
-                                    </thead>
-                                    <tbody id="admin-tx-table-body" class="divide-y divide-slate-800"></tbody>
-                                </table>
-                            </div>
-                        </div>
-                    </div>
-                    <div id="adm-pane-settings" class="space-y-6 hidden max-w-xl">
-                        <div class="bg-slate-800/60 border border-slate-700 rounded-2xl p-5 space-y-4">
-                            <h3 class="text-md font-bold text-white">ควบคุมกิจกรรมแลกเงินจริง</h3>
-                            <div class="flex items-center justify-between">
-                                <span class="text-sm">สถานะกิจกรรม</span>
-                                <input type="checkbox" id="admin-exchange-toggle" onchange="saveAdminSettings()" class="w-5 h-5 accent-amber-500 cursor-pointer">
-                            </div>
-                        </div>
-                        <div class="bg-slate-800/60 border border-slate-700 rounded-2xl p-5 space-y-4">
-                            <h3 class="text-md font-bold text-white">แก้ไขคู่มือและเลขบัญชีแอดมิน</h3>
-                            <input type="text" id="admin-acc-input-field" maxlength="10" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2 text-white text-sm font-mono">
-                            <textarea id="admin-guide-textarea" rows="4" class="w-full bg-slate-950 border border-slate-700 rounded-xl p-3 text-white text-sm"></textarea>
-                            <button onclick="saveAdminSettings()" class="bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold px-4 py-2.5 rounded-xl">บันทึกการตั้งค่า</button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <div id="edit-user-modal" class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md hidden flex items-center justify-center p-4">
-        <div class="bg-slate-900 border border-slate-700 w-full max-w-sm rounded-3xl p-6 shadow-2xl relative">
-            <button onclick="closeEditUserModal()" class="absolute top-4 right-4 text-slate-400 hover:text-white text-lg"><i class="fa-solid fa-xmark"></i></button>
-            <h3 class="text-lg font-bold text-white mb-4">แก้ไขข้อมูลผู้ใช้งาน</h3>
-            <form onsubmit="handleSaveEditedUser(event)" class="space-y-4">
-                <input type="hidden" id="edit-user-acc-orig">
-                <input type="text" id="edit-user-name" required class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-white text-sm">
-                <input type="text" id="edit-user-username" required class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-white text-sm">
-                <input type="number" id="edit-user-balance" required step="0.01" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-white text-sm">
-                <button type="submit" class="w-full bg-purple-600 text-white font-semibold py-2.5 rounded-xl">บันทึก</button>
-            </form>
-        </div>
-    </div>
-
-    <div id="message-modal" class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md hidden flex items-center justify-center p-4">
-        <div class="bg-slate-900 border border-slate-700 w-full max-w-sm rounded-3xl p-6 text-center shadow-2xl">
-            <h3 id="msg-title" class="text-lg font-bold text-white mb-2">แจ้งเตือน</h3>
-            <p id="msg-body" class="text-xs text-slate-300 mb-6"></p>
-            <button onclick="closeMessageModal()" class="w-full bg-indigo-600 text-white py-2.5 rounded-xl text-sm font-medium">ตกลง</button>
-        </div>
-    </div>
-
-    <script>
-        let dbState = {};
-        let currentUser = null;
-
-        window.onload = async function() {
-            await fetchDB();
-            checkExistingSession();
-        };
-
-        async function fetchDB() {
-            const res = await fetch('/api/state');
-            dbState = await res.json();
-        }
-
-        function showMessage(title, text) {
-            document.getElementById('msg-title').innerText = title;
-            document.getElementById('msg-body').innerText = text;
-            document.getElementById('message-modal').classList.remove('hidden');
-        }
-        function closeMessageModal() { document.getElementById('message-modal').classList.add('hidden'); }
-
-        function switchAuthTab(tab) {
-            if (tab === 'login') {
-                document.getElementById('login-form').classList.remove('hidden');
-                document.getElementById('register-form').classList.add('hidden');
-                document.getElementById('tab-login-btn').className = "flex-1 py-2.5 rounded-lg text-sm font-semibold transition bg-indigo-600 text-white shadow";
-                document.getElementById('tab-reg-btn').className = "flex-1 py-2.5 rounded-lg text-sm font-semibold transition text-slate-400";
-            } else {
-                document.getElementById('register-form').classList.remove('hidden');
-                document.getElementById('login-form').classList.add('hidden');
-                document.getElementById('tab-reg-btn').className = "flex-1 py-2.5 rounded-lg text-sm font-semibold transition bg-emerald-600 text-white shadow";
-                document.getElementById('tab-login-btn').className = "flex-1 py-2.5 rounded-lg text-sm font-semibold transition text-slate-400";
-            }
-        }
-
-        async function handleRegister(e) {
-            e.preventDefault();
-            const res = await fetch('/api/register', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({
-                    name: document.getElementById('reg-name').value,
-                    username: document.getElementById('reg-username').value,
-                    password: document.getElementById('reg-password').value
-                })
-            });
-            const data = await res.json();
-            if (data.success) {
-                currentUser = data.user;
-                localStorage.setItem('session_user', currentUser.username);
-                initDashboard();
-                showMessage("สำเร็จ", `สมัครสมาชิกเรียบร้อย เลขบัญชีของคุณคือ: ${currentUser.accountNumber}`);
-            } else {
-                showMessage("ผิดพลาด", data.message);
-            }
-        }
-
-        async function handleLogin(e) {
-            e.preventDefault();
-            const res = await fetch('/api/login', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({
-                    username: document.getElementById('login-username').value,
-                    password: document.getElementById('login-password').value
-                })
-            });
-            const data = await res.json();
-            if (data.success) {
-                currentUser = data.user;
-                localStorage.setItem('session_user', currentUser.username);
-                initDashboard();
-            } else {
-                showMessage("ผิดพลาด", data.message);
-            }
-        }
-
-        async function checkExistingSession() {
-            const saved = localStorage.getItem('session_user');
-            if (saved) {
-                await fetchDB();
-                const user = dbState.users.find(u => u.username === saved);
-                if (user) {
-                    currentUser = user;
-                    initDashboard();
-                }
-            }
-        }
-
-        function logout() {
-            currentUser = null;
-            localStorage.removeItem('session_user');
-            document.getElementById('auth-screen').classList.remove('hidden');
-            document.getElementById('dashboard-view').classList.add('hidden');
-            document.getElementById('top-nav').classList.add('hidden');
-        }
-
-        async function initDashboard() {
-            await fetchDB();
-            document.getElementById('auth-screen').classList.add('hidden');
-            document.getElementById('dashboard-view').classList.remove('hidden');
-            document.getElementById('top-nav').classList.remove('hidden');
-            updateNavUserInfo();
-            renderUserDashboard();
-        }
-
-        function updateNavUserInfo() {
-            const freshUser = dbState.users.find(u => u.username === currentUser.username);
-            if (freshUser) currentUser = freshUser;
-
-            document.getElementById('nav-acc-num').innerText = currentUser.accountNumber;
-            document.getElementById('nav-balance').innerText = currentUser.balance.toLocaleString('en-US', {minimumFractionDigits: 2});
-            document.getElementById('welcome-title').innerText = `คุณ${currentUser.name}`;
-            document.getElementById('admin-acc-display').innerText = `แอดมิน: ${dbState.settings.adminAccountNumber}`;
-            document.getElementById('guide-text-display').innerText = dbState.settings.guideText;
-
-            if (dbState.settings.exchangeEventActive) {
-                document.getElementById('exchange-banner').classList.remove('hidden');
-                document.getElementById('nav-exchange-btn').classList.remove('hidden');
-            } else {
-                document.getElementById('exchange-banner').classList.add('hidden');
-                document.getElementById('nav-exchange-btn').classList.add('hidden');
-            }
-        }
-
-        function renderUserDashboard() {
-            const txList = document.getElementById('user-tx-list');
-            const userTxs = dbState.transactions.filter(t => t.fromAcc === currentUser.accountNumber || t.toAcc === currentUser.accountNumber);
-            if (userTxs.length === 0) {
-                txList.innerHTML = `<p class="text-xs text-slate-500 text-center py-4">ยังไม่มีประวัติการทำรายการ</p>`;
-                return;
-            }
-            txList.innerHTML = userTxs.slice(-10).reverse().map(t => {
-                const isIncoming = t.toAcc === currentUser.accountNumber;
-                return `
-                    <div class="bg-slate-900/60 border border-slate-700/60 rounded-xl p-3 flex justify-between items-center text-xs">
-                        <div>
-                            <span class="font-bold ${isIncoming ? 'text-emerald-400' : 'text-rose-400'}">${isIncoming ? 'ได้รับเงิน' : 'โอนเงิน'}</span>
-                            <span class="text-slate-300 ml-2">${t.details}</span>
-                        </div>
-                        <span class="font-mono font-bold ${isIncoming ? 'text-emerald-300' : 'text-rose-300'}">${isIncoming ? '+' : '-'}${t.amount.toLocaleString()} บาท</span>
-                    </div>
-                `;
-            }).join('');
-        }
-
-        async function addReward(amount, reason) {
-            const res = await fetch('/api/transaction', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ accountNumber: currentUser.accountNumber, type: 'REWARD', amount: amount, reason: reason })
-            });
-            const data = await res.json();
-            if (data.success) {
-                currentUser = data.user;
-                await fetchDB();
-                updateNavUserInfo();
-                renderUserDashboard();
-            }
-        }
-
-        const monkQuizQuestions = [
-            { q: "วันสำคัญทางพระพุทธศาสนาใดที่พระสงฆ์ 1,250 รูป มาประชุมพร้อมกันโดยมิได้นัดหมาย?", options: ["วันวิสาขบูชา", "วันมาฆบูชา", "วันอาสาฬหบูชา", "วันเข้าพรรษา"], answer: 1 },
-            { q: "ข้อใดคือชื่อเรียกผ้าไตรจีวรของพระสงฆ์ประกอบด้วย 3 ผืน?", options: ["สบง จีวร สังฆาฏิ", "อังสะ หมวก รองเท้า", "บาตร ตาลปัตร ย่าม", "รัดอก ประคด กรองศอ"], answer: 0 },
-            { q: "ธุดงค์วัตรมีข้อปฏิบัติรวมทั้งหมดกี่ข้อ?", options: ["10 ข้อ", "13 ข้อ", "227 ข้อ", "84,000 ข้อ"], answer: 1 }
-        ];
-        let currentQuizIndex = 0;
-        function startMonkQuiz() {
-            currentQuizIndex = Math.floor(Math.random() * monkQuizQuestions.length);
-            const q = monkQuizQuestions[currentQuizIndex];
-            document.getElementById('quiz-question-text').innerText = q.q;
-            document.getElementById('quiz-options').innerHTML = q.options.map((opt, idx) => `
-                <button onclick="answerQuiz(${idx})" class="w-full text-left bg-slate-800 hover:bg-indigo-600/30 border border-slate-700 text-slate-200 p-3.5 rounded-xl text-sm transition">
-                    <span class="font-bold text-indigo-400 mr-2">${idx + 1}.</span> ${opt}
-                </button>
-            `).join('');
-            document.getElementById('quiz-modal').classList.remove('hidden');
-        }
-        function answerQuiz(idx) {
-            if (idx === monkQuizQuestions[currentQuizIndex].answer) {
-                addReward(10, "ตอบคำถามพระสงฆ์ถูกต้อง");
-                showMessage("ยินดีด้วย!", "ตอบถูกต้อง! รับ +10 บาท");
-            } else {
-                showMessage("เสียใจด้วย", "ตอบไม่ถูกต้อง");
-            }
-            closeQuizModal();
-        }
-        function closeQuizModal() { document.getElementById('quiz-modal').classList.add('hidden'); }
-
-        let tapClicksCount = 0;
-        function startClickGame() {
-            tapClicksCount = 0;
-            document.getElementById('click-count').innerText = `${tapClicksCount} / 5`;
-            document.getElementById('click-game-modal').classList.remove('hidden');
-        }
-        function registerTap() {
-            tapClicksCount++;
-            document.getElementById('click-count').innerText = `${tapClicksCount} / 5`;
-            if (tapClicksCount >= 5) {
-                addReward(1, "เล่นเกมกดหน้าจอครบ 5 ครั้ง");
-                showMessage("สำเร็จ!", "คุณกดครบ 5 ครั้งแล้ว! รับ +1 บาท");
-                closeClickGameModal();
-            }
-        }
-        function closeClickGameModal() { document.getElementById('click-game-modal').classList.add('hidden'); }
-
-        let fruitGameActive = false;
-        let fruitScore = 0;
-        let fruits = [];
-        let canvasEl, canvasCtx;
-        function startWebcamGame() {
-            fruitScore = 0;
-            document.getElementById('fruit-score').innerText = fruitScore;
-            document.getElementById('webcam-game-modal').classList.remove('hidden');
-            canvasEl = document.getElementById('game-canvas');
-            canvasCtx = canvasEl.getContext('2d');
-        }
-        function startFruitGameLoop() {
-            fruitGameActive = true;
-            fruits = [];
-            const spawner = setInterval(() => {
-                if (!fruitGameActive) { clearInterval(spawner); return; }
-                fruits.push({ x: Math.random() * 500 + 50, y: -20, radius: 20, speed: 2, emoji: '🍎' });
-            }, 1000);
-
-            canvasEl.onclick = (e) => {
-                const rect = canvasEl.getBoundingClientRect();
-                const clickX = (e.clientX - rect.left) * (canvasEl.width / rect.width);
-                const clickY = (e.clientY - rect.top) * (canvasEl.height / rect.height);
-                fruits.forEach((f, idx) => {
-                    if (Math.hypot(f.x - clickX, f.y - clickY) < 30) {
-                        fruits.splice(idx, 1);
-                        fruitScore++;
-                        document.getElementById('fruit-score').innerText = fruitScore;
-                    }
-                });
-            };
-
-            function loop() {
-                if (!fruitGameActive) return;
-                canvasEl.width = canvasEl.clientWidth;
-                canvasEl.height = canvasEl.clientHeight;
-                canvasCtx.clearRect(0, 0, canvasEl.width, canvasEl.height);
-                fruits.forEach((f, idx) => {
-                    f.y += f.speed;
-                    canvasCtx.font = "30px sans-serif";
-                    canvasCtx.fillText(f.emoji, f.x, f.y);
-                    if (f.y > canvasEl.height) fruits.splice(idx, 1);
-                });
-                if (fruitScore >= 10) {
-                    fruitGameActive = false;
-                    addReward(50, "เล่นเกมเก็บผลไม้ครบ 10 ลูก");
-                    showMessage("ยอดเยี่ยม!", "เก็บผลไม้ครบ 10 ลูก รับ +50 บาท");
-                    closeWebcamGameModal();
-                    return;
-                }
-                requestAnimationFrame(loop);
-            }
-            loop();
-        }
-        function closeWebcamGameModal() {
-            fruitGameActive = false;
-            document.getElementById('webcam-game-modal').classList.add('hidden');
-        }
-
-        function openTransferModal() { document.getElementById('transfer-modal').classList.remove('hidden'); }
-        function closeTransferModal() { document.getElementById('transfer-modal').classList.add('hidden'); }
-        async function handleTransfer(e) {
-            e.preventDefault();
-            const res = await fetch('/api/transaction', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({
-                    accountNumber: currentUser.accountNumber,
-                    type: 'TRANSFER',
-                    toAcc: document.getElementById('transfer-acc').value,
-                    amount: parseFloat(document.getElementById('transfer-amount').value),
-                    reason: document.getElementById('transfer-reason').value
-                })
-            });
-            const data = await res.json();
-            if (data.success) {
-                currentUser = data.user;
-                await fetchDB();
-                updateNavUserInfo();
-                renderUserDashboard();
-                closeTransferModal();
-                showMessage("สำเร็จ", "โอนเงินเรียบร้อย");
-            } else {
-                showMessage("ผิดพลาด", data.message);
-            }
-        }
-
-        function openExchangeModal() { document.getElementById('exchange-modal').classList.remove('hidden'); }
-        function closeExchangeModal() { document.getElementById('exchange-modal').classList.add('hidden'); }
-        async function handleExchangeSubmit(e) {
-            e.preventDefault();
-            const res = await fetch('/api/transaction', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({
-                    accountNumber: currentUser.accountNumber,
-                    type: 'EXCHANGE',
-                    webAmount: parseFloat(document.getElementById('exchange-web-amount').value),
-                    bankAccount: document.getElementById('exchange-bank-acc').value
-                })
-            });
-            const data = await res.json();
-            if (data.success) {
-                currentUser = data.user;
-                await fetchDB();
-                updateNavUserInfo();
-                renderUserDashboard();
-                closeExchangeModal();
-                showMessage("สำเร็จ", "ส่งคำขอแลกเงินแล้ว");
-            } else {
-                showMessage("ผิดพลาด", data.message);
-            }
-        }
-
-        # เพิ่มฟังก์ชัน API นี้ในไฟล์ app.py ของคุณ (เช่น วางไว้แถวๆ แหล่ง API ของแอดมิน)
-
-@app.route('/api/admin/transfer', methods=['POST'])
-def api_admin_transfer():
-    data = request.json
-    db = load_db()
-    
-    # รหัสผ่านยืนยันการโอน (ตามที่ตั้งค่าไว้: cat shop)
-    password = data.get('password', '').strip()
-    if password != "cat shop":
-        return jsonify({"success": False, "message": "รหัสผ่านยืนยันการโอนเงินไม่ถูกต้อง (ต้องใช้ 'cat shop')"})
-
-    target_acc = data.get('accountNumber', '').strip()
-    amount = float(data.get('amount', 0))
-    reason = data.get('reason', 'แอดมินโอนเงินให้')
-
-    if amount <= 0:
-        return jsonify({"success": False, "message": "จำนวนเงินไม่ถูกต้อง"})
-
-    user = next((u for u in db['users'] if u['accountNumber'] == target_acc), None)
-    if not user:
-        return jsonify({"success": False, "message": "ไม่พบเลขบัญชีผู้ใช้นี้ในระบบ"})
-
-    # เพิ่มยอดเงินให้ผู้ใช้โดยอัตโนมัติ
-    user['balance'] += amount
-
-    # บันทึกประวัติธุรกรรม
-    db['transactions'].append({
-        "id": str(uuid.uuid4()),
-        "timestamp": int(datetime.now().timestamp() * 1000),
-        "type": "ADMIN_TRANSFER",
-        "details": reason,
-        "fromAcc": db['settings']['adminAccountNumber'],
-        "toAcc": user['accountNumber'],
-        "amount": amount
-    })
-
-    save_db(db)
-    return jsonify({"success": True, "message": f"โอนเงินเข้าบัญชี {target_acc} สำเร็จจำนวน {amount} บาท"})
-    
-        function openAdminLoginModal() { document.getElementById('admin-login-modal').classList.remove('hidden'); }
-        function closeAdminLoginModal() { document.getElementById('admin-login-modal').classList.add('hidden'); }
-        async function handleAdminLogin(e) {
-            e.preventDefault();
-            const res = await fetch('/api/admin-login', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({
-                    username: document.getElementById('admin-user-input').value,
-                    password: document.getElementById('admin-pass-input').value
-                })
-            });
-            const data = await res.json();
-            if (data.success) {
-                closeAdminLoginModal();
-                openAdminDashboard();
-            } else {
-                showMessage("ผิดพลาด", data.message);
-            }
-        }
-
-        async function openAdminDashboard() {
-            await fetchDB();
-            document.getElementById('admin-dashboard-modal').classList.remove('hidden');
-            renderAdminUsers();
-            renderAdminLogs();
-            document.getElementById('admin-exchange-toggle').checked = dbState.settings.exchangeEventActive;
-            document.getElementById('admin-acc-input-field').value = dbState.settings.adminAccountNumber;
-            document.getElementById('admin-guide-textarea').value = dbState.settings.guideText;
-        }
-        function closeAdminDashboard() { document.getElementById('admin-dashboard-modal').classList.add('hidden'); if(currentUser) updateNavUserInfo(); }
-
-        function switchAdminTab(tab) {
-            ['users', 'logs', 'settings'].forEach(t => {
-                document.getElementById(`adm-pane-${t}`).classList.add('hidden');
-                document.getElementById(`adm-tab-${t}`).className = "flex-1 md:flex-none text-left px-4 py-3 rounded-xl text-sm font-medium text-slate-400 hover:bg-slate-800 transition";
-            });
-            document.getElementById(`adm-pane-${tab}`).classList.remove('hidden');
-            document.getElementById(`adm-tab-${tab}`).className = "flex-1 md:flex-none text-left px-4 py-3 rounded-xl text-sm font-medium bg-purple-600 text-white transition";
-        }
-
-        function renderAdminUsers() {
-            const tbody = document.getElementById('admin-users-table-body');
-            document.getElementById('total-users-count').innerText = `${dbState.users.length} คน`;
-            tbody.innerHTML = dbState.users.map(u => `
-                <tr>
-                    <td class="p-3 font-mono text-indigo-300">${u.accountNumber}</td>
-                    <td class="p-3 font-medium text-white">${u.name}</td>
-                    <td class="p-3 text-slate-300">${u.username}</td>
-                    <td class="p-3 text-emerald-400 font-bold">${u.balance.toLocaleString()} บาท</td>
-                    <td class="p-3 text-center space-x-2">
-                        <button onclick="openEditUser('${u.accountNumber}')" class="bg-indigo-600/20 text-indigo-400 px-2 py-1 rounded"><i class="fa-solid fa-pen"></i></button>
-                        <button onclick="deleteUser('${u.accountNumber}')" class="bg-rose-600/20 text-rose-400 px-2 py-1 rounded"><i class="fa-solid fa-trash"></i></button>
-                    </td>
-                </tr>
-            `).join('');
-        }
-
-        async function deleteUser(acc) {
-            if (confirm("ยืนยันการลบ?")) {
-                await fetch('/api/admin/delete-user', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({accountNumber: acc}) });
-                await fetchDB();
-                renderAdminUsers();
-            }
-        }
-
-        function openEditUser(acc) {
-            const u = dbState.users.find(user => user.accountNumber === acc);
-            if (!u) return;
-            document.getElementById('edit-user-acc-orig').value = acc;
-            document.getElementById('edit-user-name').value = u.name;
-            document.getElementById('edit-user-username').value = u.username;
-            document.getElementById('edit-user-balance').value = u.balance;
-            document.getElementById('edit-user-modal').classList.remove('hidden');
-        }
-        function closeEditUserModal() { document.getElementById('edit-user-modal').classList.add('hidden'); }
-
-        async function handleSaveEditedUser(e) {
-            e.preventDefault();
-            await fetch('/api/admin/edit-user', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({
-                    originalAcc: document.getElementById('edit-user-acc-orig').value,
-                    name: document.getElementById('edit-user-name').value,
-                    username: document.getElementById('edit-user-username').value,
-                    balance: parseFloat(document.getElementById('edit-user-balance').value)
-                })
-            });
-            closeEditUserModal();
-            await fetchDB();
-            renderAdminUsers();
-            if (currentUser && currentUser.accountNumber === document.getElementById('edit-user-acc-orig').value) updateNavUserInfo();
-        }
-
-        function renderAdminLogs() {
-            document.getElementById('admin-exchange-requests-list').innerHTML = dbState.exchangeRequests.map(r => `
-                <div class="bg-slate-950 border border-slate-800 rounded-xl p-3 flex justify-between items-center text-xs">
-                    <div>ผู้ใช้: ${r.username} (ขอแลก ${r.webAmount} บาท -> ธนาคาร: ${r.bankAccount})</div>
-                    <button onclick="removeReq('${r.id}')" class="bg-slate-800 text-slate-300 px-3 py-1 rounded">ลบ</button>
-                </div>
-            `).join('') || '<p class="text-xs text-slate-500">ไม่มีคำขอ</p>';
-
-            document.getElementById('admin-tx-table-body').innerHTML = dbState.transactions.slice(-20).reverse().map(t => `
-                <tr>
-                    <td class="p-3 text-slate-400">${new Date(t.timestamp).toLocaleString('th-TH')}</td>
-                    <td class="p-3 font-bold text-indigo-300">${t.type}</td>
-                    <td class="p-3 text-slate-200">${t.details} (${t.amount} บาท)</td>
-                    <td class="p-3 text-center"><button onclick="deleteTx('${t.id}')" class="bg-rose-600/20 text-rose-400 px-2 py-1 rounded"><i class="fa-solid fa-trash"></i></button></td>
-                </tr>
-            `).join('') || '<tr><td colspan="4" class="p-center text-slate-500">ไม่มีประวัติ</td></tr>';
-        }
-
-        async function removeReq(id) {
-            await fetch('/api/admin/remove-req', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id}) });
-            await fetchDB();
-            renderAdminLogs();
-        }
-
-        async function deleteTx(id) {
-            await fetch('/api/admin/delete-tx', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id}) });
-            await fetchDB();
-            renderAdminLogs();
-        }
-
-        async function saveAdminSettings() {
-            await fetch('/api/admin/update-settings', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({
-                    exchangeEventActive: document.getElementById('admin-exchange-toggle').checked,
-                    adminAccountNumber: document.getElementById('admin-acc-input-field').value,
-                    guideText: document.getElementById('admin-guide-textarea').value
-                })
-            });
-            await fetchDB();
-            showMessage("สำเร็จ", "บันทึกการตั้งค่าเรียบร้อยแล้ว");
-        }
-    </script>
-</body>
-</html>
+def saveimgs(name="img"):
+    out = []
+    for f in request.files.getlist(name):
+        if f and f.filename:
+            ext = f.filename.rsplit(".", 1)[-1].lower()
+            if ext in ("png", "jpg", "jpeg", "gif", "webp"):
+                n = secrets.token_hex(10) + "." + ext
+                f.save(os.path.join(UP, n))
+                out.append("/uploads/" + n)
+    return out
+
+
+@app.route("/uploads/<n>")
+def uploads(n):
+    return send_from_directory(UP, n)
+
+
+def top(u):
+    return bool(u) and u["role"] in TOP
+
+
+def lead(u):
+    return bool(u) and u["role"] in ("head", "deputy")
+
+
+def mgr(u):
+    return top(u) or lead(u)
+
+
+def rank(u):
+    return u.get("title") or ROLES.get(u["role"], "")
+
+
+def cur():
+    if "u" in g:
+        return g.u
+    u = None
+    if session.get("admin"):
+        u = {"id": 0, "role": "admin", "rb": ADMIN_USER, "dept": "", "st": [], "uname": ADMIN_USER}
+    elif session.get("uid"):
+        u = one(session["uid"], "user")
+        if not u:
+            session.pop("uid", None)
+    g.u = u
+    return u
+
+
+def applicant():
+    a = one(session.get("app"), "app") if session.get("app") else None
+    return a if a and a.get("approved") else None
+
+
+def ident():
+    return session.get("rb") or cur() or applicant()
+
+
+def tog(n):
+    r = rows("tog")
+    if not r:
+        add("tog", {str(i): i <= 4 for i in range(1, 11)})
+        r = rows("tog")
+    return bool(r[0].get(str(n)))
+
+
+def sn_names():
+    return [d["name"] for d in rows("sn")]
+
+
+@app.before_request
+def guard():
+    session.permanent = True
+    p = request.path
+    if p.startswith("/uploads") or p.startswith("/chat/susp") or p in ("/logout", "/rbout"):
+        return
+    u = cur()
+    if u and u["role"] != "admin" and "พักราชการ" in u.get("st", []):
+        return redirect("/chat/susp")
+    if session.get("rb") and session.get("rbk") == "user":
+        nm = session["rb"].lower()
+        if not any(x["name"].lower() == nm for x in rows("rbuser")):
+            session.pop("rb", None)
+            session.pop("rbk", None)
+
+
+CSS = """
+*{box-sizing:border-box}
+body{margin:0;font-family:'Sarabun','Tahoma',sans-serif;background:radial-gradient(circle at top,#13214a 0,#070b16 60%);color:#e8ecf5;min-height:100vh;overflow-x:hidden}
+.wrap{max-width:900px;margin:0 auto;padding:14px;position:relative;z-index:2}
+.top{display:flex;align-items:center;gap:12px;padding:10px 14px;background:linear-gradient(90deg,#7a0012,#0b2a7a);border-bottom:3px solid #e11d2e;position:sticky;top:0;z-index:5}
+.top .s1{font-size:12px;opacity:.85}.top .s2{font-size:18px;font-weight:700}
+.bk{background:#0a1330;color:#fff;border:1px solid #fff5;border-radius:8px;padding:8px 12px;font-size:15px;cursor:pointer}
+.brand{text-align:center;padding:24px 10px 6px}
+.brand img{width:190px;max-width:55%;filter:drop-shadow(0 0 14px #1d4ed8)}
+.unit{font-size:22px;font-weight:800;letter-spacing:1px;background:linear-gradient(90deg,#ff1f3d,#2563ff,#ff1f3d);-webkit-background-clip:text;color:transparent}
+.hello{font-size:26px;font-weight:800;margin-top:6px}.hello2{font-size:18px;color:#cbd5f5}
+.card{background:linear-gradient(145deg,#101a33,#0a1022);border:1px solid #25346a;border-left:5px solid #d62828;border-radius:10px;padding:12px;margin:10px 0;box-shadow:0 4px 14px #0008}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px;margin-top:14px}
+.tile{display:block;text-decoration:none;color:#fff;background:linear-gradient(145deg,#14234f,#0b1226);border:1px solid #2b3d7a;border-bottom:4px solid #e11d2e;border-radius:12px;padding:16px 10px;text-align:center;font-weight:700;transition:.2s}
+.tile:hover{transform:translateY(-3px);border-bottom-color:#2563ff;box-shadow:0 6px 20px #2563ff55}
+.tile i{display:block;font-style:normal;font-size:34px;margin-bottom:6px}
+.btn,button.btn{display:inline-block;background:linear-gradient(90deg,#c1121f,#1d4ed8);color:#fff;border:0;border-radius:8px;padding:10px 18px;font-size:16px;font-weight:700;cursor:pointer;text-decoration:none;margin:4px 2px}
+.sm{display:inline-block;background:#1e2d5e;color:#fff;border:1px solid #3b4f95;border-radius:6px;padding:4px 10px;font-size:13px;cursor:pointer;text-decoration:none;margin:2px}
+.sm.r{background:#7a0012;border-color:#c1121f}
+input,select,textarea{width:100%;background:#0a1330;color:#fff;border:1px solid #34478a;border-radius:8px;padding:9px;margin:4px 0;font-size:15px;font-family:inherit}
+input[type=checkbox]{width:auto}
+label{font-size:14px;color:#c9d3ff}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{border:1px solid #2b3d7a;padding:6px;text-align:left;vertical-align:top}th{background:#1a2a60}
+details{background:#0d1633;border:1px solid #2b3d7a;border-radius:8px;padding:8px;margin:8px 0}summary{cursor:pointer;font-weight:700}
+.chip{display:inline-block;background:#7a0012;border-radius:12px;padding:2px 9px;font-size:12px;margin:2px}
+.mut{color:#8fa0d8;font-size:12px}.pre{white-space:pre-wrap;word-break:break-word}
+.th{max-width:140px;max-height:140px;border-radius:6px;margin:4px;border:2px solid #2563ff}
+.err{background:#5b0010;border:1px solid #ff3b50;padding:10px;border-radius:8px;margin:8px 0}.ok{background:#0b3d20;border:1px solid #2fbf6b;padding:10px;border-radius:8px;margin:8px 0}
+.cb{height:55vh;overflow-y:auto;background:#070d20;border:1px solid #2b3d7a;border-radius:10px;padding:8px}
+.m{background:#13224f;border-radius:10px;padding:7px 10px;margin:6px 0;max-width:90%;word-break:break-word}.m b{font-size:12px;color:#9db4ff;display:block}.m.ann{border:2px solid #e11d2e;background:#2a0a14}
+.cf{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}.cf input[type=text],.cf #ct{flex:1;min-width:150px}
+.fl{position:fixed;top:-60px;z-index:1;font-size:28px;opacity:.28;animation:fall linear infinite;pointer-events:none}
+@keyframes fall{to{transform:translateY(115vh) rotate(360deg)}}
+.modal{position:fixed;inset:0;background:#000c;z-index:50;display:flex;align-items:center;justify-content:center;overflow:auto}
+.mbox{background:#0a1022;border:6px solid;border-image:repeating-linear-gradient(45deg,#e11d2e 0 14px,#1d4ed8 14px 28px) 6;padding:14px;max-width:92vw;max-height:92vh;overflow:auto;text-align:center}
+.mbox img{max-width:100%;margin:6px 0}
+#nt{position:fixed;right:10px;bottom:10px;z-index:40}#nt div{background:#0b2a7a;border:2px solid #e11d2e;border-radius:10px;padding:8px;margin-top:6px}
+a{color:#8fb0ff}
 """
 
-if __name__ == '__main__':
-    load_db()
-    print("Starting Flask application...")
-    print("Admin Username: 1482")
-    print("Admin Password: 1842111482")
-    app.run(host='0.0.0.0', port=5000, debug=True)
+JS = """
+(function(){var ic=['\\u{1F4C4}','\\u26D3','\\u{1F512}','\\u{1F6E1}','\\u{1F526}','\\u{1FAAA}','\\u{1F52B}','\\u{1F4DC}','\\u{1F50D}','\\u{1F3CF}'];
+for(var i=0;i<20;i++){var s=document.createElement('span');s.className='fl';s.textContent=ic[i%ic.length];s.style.left=(Math.random()*100)+'vw';s.style.animationDuration=(9+Math.random()*14)+'s';s.style.animationDelay=(-Math.random()*20)+'s';document.body.appendChild(s)}
+setInterval(function(){var a=document.activeElement;if(a&&(a.tagName=='INPUT'||a.tagName=='TEXTAREA'))return;location.reload()},3600000)})();
+"""
+
+NOTIF = """
+(function(){var b=document.createElement('div');b.id='nt';document.body.appendChild(b);
+async function p(){try{var r=await fetch('/notif');var j=await r.json();b.innerHTML='';j.forEach(function(x){var d=document.createElement('div');d.textContent=x.name+' ขอเป็นเพื่อน ';var a=document.createElement('button');a.className='sm';a.textContent='รับ';a.onclick=async function(){await fetch('/friend/ok/'+x.id,{method:'POST'});p()};d.appendChild(a);b.appendChild(d)})}catch(z){}}
+p();setInterval(p,6000)})();
+"""
+
+CHATJS = """
+var last=0,box=document.getElementById('cb');
+function add(m){var d=document.createElement('div');d.className='m'+(m.ann?' ann':'');var h=document.createElement('b');h.textContent=m.name+'  '+m.ts;d.appendChild(h);
+if(m.title){var t=document.createElement('div');t.style.fontWeight='700';t.textContent=m.title;d.appendChild(t)}
+var p=document.createElement('div');p.textContent=m.text;d.appendChild(p);
+(m.imgs||[]).forEach(function(u){var i=document.createElement('img');i.src=u;i.className='th';d.appendChild(i)});box.appendChild(d);box.scrollTop=box.scrollHeight}
+async function poll(){try{var r=await fetch('/chat/'+CH+'/poll?after='+last);var j=await r.json();j.msgs.forEach(function(m){add(m);last=m.id});var s=document.getElementById('stt');if(s&&j.status)s.textContent=j.status}catch(x){}}
+document.getElementById('cf').onsubmit=async function(ev){ev.preventDefault();var f=new FormData();f.append('text',document.getElementById('ct').value);var fs=document.getElementById('ci').files;for(var i=0;i<fs.length;i++)f.append('img',fs[i]);document.getElementById('ct').value='';document.getElementById('ci').value='';await fetch('/chat/'+CH+'/send',{method:'POST',body:f});poll()};
+poll();setInterval(poll,1500);
+"""
+
+
+def page(title, body, brand=False, alert=""):
+    u = cur()
+    if brand:
+        hd = '<div class="brand"><img src="%s"><div class="unit">กองพันสารวัตรทหารบกที่ 11</div><div class="hello">สวัสดี</div><div class="hello2">แผนกตรวจสอบภายใน</div></div>' % e(LOGO)
+    else:
+        hd = '<div class="top"><button class="bk" onclick="history.back()">&#8592; ย้อนกลับ</button><div><div class="s1">แผนกตรวจสอบภายใน</div><div class="s2">%s</div></div></div>' % e(title)
+    ex = ""
+    if u and u["role"] != "admin":
+        ex += "<script>" + NOTIF + "</script>"
+    if u and u["role"] == "admin":
+        ex += "<script>setInterval(function(){var a=document.createElement('a');a.href='/backup';a.download='';document.body.appendChild(a);a.click();a.remove()},3600000)</script>"
+    return '<!doctype html><html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title><style>%s</style></head><body>%s<div class="wrap">%s</div>%s<script>%s</script>%s</body></html>' % (e(title), CSS, hd, body, alert, JS, ex)
+
+
+def fm(action, inner, btn="ตกลง", files=False, cls="btn"):
+    return '<form method="post" action="%s" %s>%s<input type="hidden" name="next" value="%s"><button class="%s">%s</button></form>' % (action, 'enctype="multipart/form-data"' if files else "", inner, e(request.path), cls, btn)
+
+
+def inp(name, label, area=0, val="", req=True, typ="text"):
+    r = "required" if req else ""
+    if area == 1:
+        return '<label>%s</label><textarea name="%s" rows="4" %s>%s</textarea>' % (e(label), name, r, e(val))
+    if area == 2:
+        return '<label>%s</label><select name="%s"><option value="text">ข้อความ</option><option value="image">รูปภาพ</option></select>' % (e(label), name)
+    return '<label>%s</label><input type="%s" name="%s" value="%s" %s>' % (e(label), typ, name, e(val), r)
+
+
+def fileinp(name="img", label="รูปภาพ (เลือกจากคลังรูปภาพได้หลายรูป)"):
+    return '<label>%s</label><input type="file" name="%s" accept="image/*" multiple>' % (e(label), name)
+
+
+def back():
+    return redirect(request.form.get("next") or "/")
+
+
+def deny(msg="ไม่มีสิทธิ์เข้าถึง"):
+    return page("ไม่อนุญาต", '<div class="err">%s</div><a class="btn" href="/">กลับหน้าแรก</a>' % e(msg))
+
+
+def allow(kind):
+    u = cur()
+    if not u:
+        return False
+    return u["role"] == "admin" if K[kind]["p"] == "admin" else top(u)
+
+
+def fields_form(kind, d=None, dept="", ref=""):
+    s = ""
+    for k, lb, ar in K[kind]["f"]:
+        s += inp(k, lb, ar, (d or {}).get(k, ""), req=(k != "text"))
+    s += '<input type="hidden" name="dept" value="%s"><input type="hidden" name="ref" value="%s">' % (e(dept), e(ref))
+    if K[kind]["img"]:
+        s += fileinp()
+    return s
+
+
+def addbox(kind, label="เพิ่มรายการ", dept="", ref=""):
+    if not allow(kind):
+        return ""
+    return '<details><summary>+ %s</summary>%s</details>' % (e(label), fm("/a/" + kind, fields_form(kind, None, dept, ref), "บันทึก", True))
+
+
+def ctl(d):
+    if not allow(d["kind"]):
+        return ""
+    return '<a class="sm" href="/edit/%s">แก้ไข</a>' % d["id"] + fm("/del/%s" % d["id"], "", "ลบ", False, "sm r")
+
+
+@app.route("/a/<kind>", methods=["POST"])
+def a_add(kind):
+    if kind not in K or not allow(kind):
+        return deny()
+    d = {k: request.form.get(k, "").strip() for k, _, _ in K[kind]["f"]}
+    if K[kind]["img"]:
+        d["imgs"] = saveimgs()
+    if kind == "law":
+        d["cat"] = request.form.get("ref", "")
+    add(kind, d, request.form.get("dept", ""))
+    return back()
+
+
+@app.route("/edit/<int:i>", methods=["GET", "POST"])
+def a_edit(i):
+    d = one(i)
+    if not d or d["kind"] not in K or not allow(d["kind"]):
+        return deny()
+    kind = d["kind"]
+    if request.method == "POST":
+        nd = {k: request.form.get(k, "").strip() for k, _, _ in K[kind]["f"]}
+        if K[kind]["img"]:
+            nd["imgs"] = (d.get("imgs") or []) + saveimgs()
+        upd(i, **nd)
+        return redirect(request.form.get("next") or "/")
+    nx = request.referrer or "/"
+    body = '<div class="card"><form method="post" enctype="multipart/form-data">%s<input type="hidden" name="next" value="%s"><button class="btn">บันทึกการแก้ไข</button></form>%s</div>' % (fields_form(kind, d), e(nx), imgs(d.get("imgs")))
+    return page("แก้ไขรายการ", body)
+
+
+@app.route("/del/<int:i>", methods=["POST"])
+def a_del(i):
+    d = one(i)
+    u = cur()
+    if not d or not u:
+        return deny()
+    if d["kind"] in K and allow(d["kind"]):
+        if d["kind"] == "lawcat":
+            for x in rows("law", f=lambda z: z.get("cat") == str(i)):
+                delete(x["id"])
+        delete(i)
+    elif d["kind"] == "review" and (top(u) or (lead(u) and u["dept"] == d["dept"])):
+        delete(i)
+    elif d["kind"] in ("rolereq",) and top(u):
+        delete(i)
+    else:
+        return deny()
+    return back()
+
+
+def tiles(lst):
+    return '<div class="grid">' + "".join('<a class="tile" href="%s"><i>%s</i>%s</a>' % (h, ic, e(t)) for h, t, ic in lst) + "</div>"
+
+
+@app.route("/")
+def home():
+    if ident():
+        return redirect("/menu")
+    return page("หน้าแรก", '<div style="text-align:center"><a class="btn" href="/rb">เข้าสู่ระบบ</a></div>', brand=True)
+
+
+@app.route("/rb", methods=["GET", "POST"])
+def rb_login():
+    msg = ""
+    if request.method == "POST":
+        nm = request.form.get("rb", "").strip()
+        if not nm:
+            msg = "กรุณากรอกชื่อ Roblox"
+        elif any(x["name"].lower() == nm.lower() for x in rows("rbban")):
+            msg = "ชื่อนี้ไม่ได้รับอนุญาตให้เข้าสู่ระบบ"
+        elif any(x["name"].lower() == nm.lower() for x in rows("rbuser")):
+            msg = "ชื่อผู้ใช้นี้ซ้ำแล้ว กรุณาใช้ชื่ออื่น"
+        else:
+            add("rbuser", {"name": nm})
+            session["rb"] = nm
+            session["rbk"] = "user"
+            session["alert"] = 1
+            return redirect("/menu")
+    body = ('<div class="err">%s</div>' % e(msg) if msg else "") + '<div class="card"><form method="post">%s<button class="btn">เข้าสู่ระบบ</button></form></div>' % inp("rb", "ชื่อ Roblox")
+    return page("เข้าสู่ระบบ Roblox", body, brand=True)
+
+
+@app.route("/rbout")
+def rbout():
+    session.clear()
+    return redirect("/")
+
+
+@app.route("/logout")
+def logout():
+    for k in ("admin", "uid", "app"):
+        session.pop(k, None)
+    return redirect("/menu")
+
+
+@app.route("/alertok", methods=["POST"])
+def alertok():
+    session.pop("alert", None)
+    return redirect("/menu")
+
+
+@app.route("/menu")
+def menu():
+    if not ident():
+        return redirect("/rb")
+    u = cur()
+    t = [(1, "/news", "ประกาศข่าวสาร", "📢"), (2, "/login", "เข้าสู่ระบบต่างๆ", "🔐"), (3, "/former", "รายชื่ออดีตแผนกตรวจสอบภายใน", "📜"), (4, "/rules", "ระเบียบต่างๆ", "📘"), (5, "/apply", "รับสมัครฝ่ายต่างๆ", "📝"), (6, "/stats", "ดูสถิติผู้สมัคร", "📊"), (7, "/leadapply", "สมัครผู้ควบคุมฝ่ายและคณะบริหาร", "🎖"), (8, "/review", "รีวิวพนักงานหรือร้องเรียนพฤติกรรม", "⚠️"), (10, "/rolereq", "แจ้งขอโรลคณะบริหาร", "🛡")]
+    lst = []
+    for n, h, tt, ic in t:
+        if not tog(n):
+            continue
+        if n in (4, 6) and not u:
+            continue
+        lst.append((h, tt, ic))
+    if u:
+        lst.append(("/panel", "แผงจัดการของฉัน", "🧰"))
+        if u["role"] != "admin":
+            lst.append(("/profile", "จัดการโปรไฟล์", "👤"))
+    if applicant():
+        lst.append(("/myapp", "ห้องผู้สมัครของฉัน", "💬"))
+    lst.append(("/rbout", "ออกจากระบบ Roblox", "🚪"))
+    al = ""
+    if session.get("alert"):
+        ims = []
+        for a in rows("alert"):
+            ims += a.get("imgs", [])
+        if ims:
+            al = '<div class="modal"><div class="mbox">%s<form method="post" action="/alertok"><button class="btn">ถัดไป</button></form></div></div>' % "".join('<img src="%s">' % e(x) for x in ims)
+        else:
+            session.pop("alert", None)
+    return page("เมนูหลัก", '<div class="card">ยินดีต้อนรับ <b>%s</b></div>' % e(session.get("rb") or (u and u["rb"]) or "") + tiles(lst), alert=al)
+
+
+def need(n):
+    if not ident():
+        return redirect("/rb")
+    if not tog(n):
+        return deny("ช่องนี้ปิดอยู่")
+    return None
+
+
+@app.route("/news")
+def news():
+    r = need(1)
+    if r:
+        return r
+    b = addbox("news", "เพิ่มประกาศ")
+    for d in reversed(rows("news")):
+        b += '<details><summary>%s <span class="mut">%s</span></summary><div class="pre">%s</div>%s%s</details>' % (e(d["title"]), e(d["ts"]), e(d.get("text", "")), imgs(d.get("imgs")), ctl(d))
+    return page(CHN[1], b or "ยังไม่มีประกาศ")
+
+
+@app.route("/login")
+def login_menu():
+    r = need(2)
+    if r:
+        return r
+    t = [("/login/director", "เข้าสู่ระบบผู้อำนวยการ", "🎖"), ("/login/lead", "เข้าสู่ระบบผู้ควบคุมฝ่ายและรองผู้ควบคุมฝ่าย", "🛡"), ("/login/staff", "เข้าสู่ระบบเจ้าหน้าที่ตรวจสอบภายใน", "🪪"), ("/login/applicant", "เข้าสู่ระบบผู้สมัคร", "📝")]
+    return page(CHN[2], tiles(t))
+
+
+@app.route("/login/<k>", methods=["GET", "POST"])
+def login_do(k):
+    r = need(2)
+    if r:
+        return r
+    if k not in ("director", "lead", "staff", "applicant"):
+        return deny("ไม่พบหน้า")
+    msg = ""
+    if request.method == "POST":
+        un = request.form.get("uname", "").strip()
+        pw = request.form.get("pw", "")
+        if k == "director" and un == ADMIN_USER and pw == ADMIN_PASS:
+            session["admin"] = 1
+            session["rb"] = ADMIN_USER
+            return redirect("/panel")
+        if k == "applicant":
+            a = [x for x in rows("app") if x.get("uname") == un and x.get("pw") == pw and x.get("approved")]
+            if a:
+                session["app"] = a[0]["id"]
+                session["rb"] = a[0]["rb"]
+                return redirect("/myapp")
+        else:
+            roles = {"director": TOP[1:], "lead": ("head", "deputy"), "staff": ("staff",)}[k]
+            us = [x for x in rows("user") if x.get("uname") == un and x.get("pw") == pw and pw and x["role"] in roles]
+            if us:
+                session["uid"] = us[0]["id"]
+                session["rb"] = us[0]["rb"]
+                return redirect("/panel")
+        msg = "ชื่อผู้ใช้หรือรหัสไม่ถูกต้อง หรือยังไม่ได้รับการอนุมัติ"
+    body = ('<div class="err">%s</div>' % e(msg) if msg else "") + '<div class="card"><form method="post">%s%s<button class="btn">เข้าสู่ระบบ</button></form></div>' % (inp("uname", "ชื่อผู้ใช้"), inp("pw", "รหัสผ่าน", typ="password"))
+    if k == "staff":
+        ds = '<select name="dept"><option value="adm">ฝ่ายธุรการ</option><option value="case">ฝ่ายพิจารณาคดีและคำร้อง</option><option value="inv">ฝ่ายสืบสวนสอบสวน</option></select>'
+        body += '<details><summary>ขอสมัครบัญชีเจ้าหน้าที่ (รอผู้ควบคุมฝ่ายอนุมัติ)</summary><form method="post" action="/sreq">%s%s%s<label>ฝ่าย</label>%s<button class="btn">ส่งคำขอ</button></form></details>' % (inp("uname", "ชื่อผู้ใช้"), inp("pw", "รหัสผ่าน", typ="password"), inp("rb", "ชื่อ Roblox"), ds)
+    return page({"director": "เข้าสู่ระบบผู้อำนวยการ", "lead": "เข้าสู่ระบบผู้ควบคุมฝ่าย", "staff": "เข้าสู่ระบบเจ้าหน้าที่", "applicant": "เข้าสู่ระบบผู้สมัคร"}[k], body)
+
+
+def uname_taken(un):
+    return un == ADMIN_USER or any(x.get("uname") == un for x in rows("user")) or any(x.get("uname") == un for x in rows("app"))
+
+
+@app.route("/sreq", methods=["POST"])
+def sreq():
+    un = request.form.get("uname", "").strip()
+    d = request.form.get("dept", "adm")
+    if not un or uname_taken(un) or any(x.get("uname") == un for x in rows("sreq")):
+        return deny("ชื่อผู้ใช้นี้ถูกใช้แล้ว")
+    add("sreq", {"uname": un, "pw": request.form.get("pw", ""), "rb": request.form.get("rb", "").strip(), "sub": d}, "adm" if d == "adm" else "inv")
+    return page("ส่งคำขอแล้ว", '<div class="ok">ส่งคำขอแล้ว รอผู้ควบคุมฝ่ายอนุมัติ</div>')
+
+
+@app.route("/former")
+def former():
+    r = need(3)
+    if r:
+        return r
+    b = addbox("former", "เพิ่มรายชื่ออดีต")
+    b += '<div style="overflow-x:auto"><table><tr><th>ยศ</th><th>ชื่อ Roblox</th><th>เริ่ม</th><th>สิ้นสุด</th><th>เหตุผล</th><th>บันทึกเมื่อ</th><th></th></tr>'
+    for d in reversed(rows("former")):
+        b += "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (e(d.get("rank")), e(d.get("rb")), e(d.get("start")), e(d.get("end")), e(d.get("reason")), e(d["ts"]), ctl(d))
+    return page(CHN[3], b + "</table></div>")
+
+
+@app.route("/rules")
+def rules():
+    r = need(4)
+    if r:
+        return r
+    u = cur()
+    if not u:
+        return deny("เฉพาะเจ้าหน้าที่ภายในเท่านั้น")
+    b = ""
+    for dp, nm in (("dress", "ระเบียบแต่งกาย"), ("duty", "กฎระเบียบและการปฏิบัติหน้าที่")):
+        b += "<h3>%s</h3>" % nm + addbox("rule", "เพิ่ม" + nm, dp)
+        for d in rows("rule", dp):
+            b += '<details><summary>%s</summary><div class="pre">%s</div>%s%s</details>' % (e(d.get("title")), e(d.get("text", "")), imgs(d.get("imgs")), ctl(d))
+    return page(CHN[4], b)
+
+
+@app.route("/apply")
+def apply_menu():
+    r = need(5)
+    if r:
+        return r
+    return page(CHN[5], tiles([("/apply/adm", "สมัครธุรการ", "🗂"), ("/apply/inv", "รับสมัครสืบสวนสอบสวนและพิจารณาคดีและคำร้อง", "🔎"), ("/result", "ดูผลการสมัคร", "📋")]))
+
+
+def form_fields(d):
+    if d == "lead":
+        return [{"label": x, "type": "image"} for x in LEADF]
+    return rows("field", d)
+
+
+def submit_app(d, back_to):
+    rb = request.form.get("rb", "").strip()
+    un = request.form.get("uname", "").strip()
+    pw = request.form.get("pw", "")
+    if not rb or not un or not pw:
+        return deny("กรุณากรอกชื่อ Roblox ชื่อผู้ใช้ และรหัสผ่านให้ครบ")
+    if uname_taken(un) or any(x.get("uname") == un for x in rows("sreq")):
+        return deny("ชื่อผู้ใช้นี้ถูกใช้แล้ว")
+    vals = []
+    for i, f in enumerate(form_fields(d)):
+        if f["type"] == "image":
+            vals.append({"label": f["label"], "type": "image", "val": saveimgs("f%d" % i)})
+        else:
+            vals.append({"label": f["label"], "type": "text", "val": request.form.get("f%d" % i, "")})
+    add("app", {"rb": rb, "uname": un, "pw": pw, "vals": vals, "approved": 0, "status": "รออนุมัติ"}, d)
+    return page("ส่งแล้ว", '<div class="ok">ส่งใบสมัครแล้ว รอการอนุมัติ หลังอนุมัติให้เข้าสู่ระบบผู้สมัครด้วยชื่อผู้ใช้และรหัสที่ตั้งไว้</div>')
+
+
+def apply_form(d, title):
+    u = cur()
+    s = ""
+    for i, f in enumerate(form_fields(d)):
+        s += fileinp("f%d" % i, f["label"]) if f["type"] == "image" else inp("f%d" % i, f["label"], 1 if f["type"] == "area" else 0)
+    b = '<div class="card"><form method="post" enctype="multipart/form-data">%s%s%s%s<button class="btn">ส่งใบสมัคร</button></form></div>' % (inp("rb", "ชื่อ Roblox"), inp("uname", "ชื่อผู้ใช้สำหรับเข้าสู่ระบบผู้สมัคร"), inp("pw", "รหัสผ่าน", typ="password"), s)
+    if u and u["role"] == "admin" and d != "lead":
+        b += "<details><summary>จัดการช่องกรอก (แอดมิน)</summary>"
+        b += addbox("field", "เพิ่มช่องกรอก", d)
+        for f in rows("field", d):
+            b += '<div class="card">%s (%s) %s</div>' % (e(f["label"]), e(f["type"]), ctl(f))
+        b += "</details>"
+    return page(title, b)
+
+
+@app.route("/apply/<d>", methods=["GET", "POST"])
+def apply_do(d):
+    r = need(5)
+    if r:
+        return r
+    if d not in ("adm", "inv"):
+        return deny("ไม่พบหน้า")
+    if request.method == "POST":
+        return submit_app(d, "/apply")
+    return apply_form(d, "สมัครธุรการ" if d == "adm" else "รับสมัครสืบสวนสอบสวนและพิจารณาคดีและคำร้อง")
+
+
+@app.route("/leadapply", methods=["GET", "POST"])
+def leadapply():
+    r = need(7)
+    if r:
+        return r
+    if request.method == "POST":
+        return submit_app("lead", "/")
+    return apply_form("lead", CHN[7])
+
+
+@app.route("/result", methods=["GET", "POST"])
+def result():
+    r = need(5)
+    if r:
+        return r
+    b = '<div class="card"><form method="post">%s<button class="btn">ค้นหา</button></form></div>' % inp("rb", "ชื่อ Roblox")
+    if request.method == "POST":
+        nm = request.form.get("rb", "").strip().lower()
+        fnd = [x for x in rows("app") if x["rb"].lower() == nm and x.get("approved")]
+        if not fnd:
+            b += '<div class="err">ไม่มีในฐานข้อมูล</div>'
+        for x in fnd:
+            st = "ข้อมูลเป็นความลับ" if x["dept"] == "inv" else x.get("status")
+            b += '<div class="card"><b>%s</b><br>%s<br>สถานะ: %s</div>' % (e(x["rb"]), e(DEPTS[x["dept"]]), e(st))
+    return page("ดูผลการสมัคร", b)
+
+
+@app.route("/stats")
+def stats():
+    r = need(6)
+    if r:
+        return r
+    if not cur():
+        return deny()
+    u = cur()
+    ap = rows("app")
+    b = '<div style="overflow-x:auto"><table><tr><th>สถานะ</th><th>ธุรการ</th><th>สืบสวนฯ</th><th>ผู้ควบคุมฯ/บริหาร</th>%s</tr>' % ("<th></th>" if u["role"] == "admin" else "")
+    for s in ["รออนุมัติ"] + AST + [x for x in LST if x not in AST]:
+        c = [len([x for x in ap if x["dept"] == d and x.get("status") == s]) for d in ("adm", "inv", "lead")]
+        b += "<tr><td>%s</td><td>%d</td><td>%d</td><td>%d</td>" % (e(s), c[0], c[1], c[2])
+        if u["role"] == "admin":
+            b += "<td>" + fm("/statclear", '<input type="hidden" name="s" value="%s">' % e(s), "ล้าง", False, "sm r") + "</td>"
+        b += "</tr>"
+    return page(CHN[6], b + '</table></div><div class="mut">อัปเดตอัตโนมัติทุก 1 ชั่วโมง</div>')
+
+
+@app.route("/statclear", methods=["POST"])
+def statclear():
+    u = cur()
+    if not u or u["role"] != "admin":
+        return deny()
+    for x in rows("app", f=lambda z: z.get("status") == request.form.get("s")):
+        delete(x["id"])
+    return back()
+
+
+@app.route("/review", methods=["GET", "POST"])
+def review():
+    r = need(8)
+    if r:
+        return r
+    msg = ""
+    if request.method == "POST":
+        nm = request.form.get("rb", "").strip().lower()
+        t = [x for x in rows("user") if x["rb"].lower() == nm]
+        if not t:
+            msg = "ชื่อ Roblox ไม่ตรงกับรายชื่อเจ้าหน้าที่ ไม่สามารถส่งได้"
+        else:
+            add("review", {"rb": t[0]["rb"], "text": request.form.get("text", ""), "imgs": saveimgs(), "by": session.get("rb", "")}, t[0]["dept"])
+            msg = "ok"
+    b = ""
+    if msg == "ok":
+        b += '<div class="ok">ส่งเรียบร้อย</div>'
+    elif msg:
+        b += '<div class="err">%s</div>' % e(msg)
+    b += '<div class="card"><form method="post" enctype="multipart/form-data">%s%s%s<button class="btn">ส่ง</button></form></div>' % (inp("rb", "ชื่อ Roblox ของเจ้าหน้าที่"), inp("text", "พฤติกรรม", 1), fileinp())
+    u = cur()
+    if mgr(u):
+        b += "<h3>รายการที่ส่งเข้ามา</h3>"
+        for d in reversed(rows("review")):
+            if top(u) or d["dept"] == u["dept"]:
+                b += '<details><summary>%s <span class="mut">%s</span></summary><div class="pre">%s</div>%s%s</details>' % (e(d["rb"]), e(d["ts"]), e(d.get("text")), imgs(d.get("imgs")), fm("/del/%s" % d["id"], "", "ลบ", False, "sm r"))
+    return page(CHN[8], b)
+
+
+@app.route("/rolereq", methods=["GET", "POST"])
+def rolereq():
+    r = need(10)
+    if r:
+        return r
+    msg = ""
+    if request.method == "POST":
+        un = request.form.get("uname", "").strip()
+        if uname_taken(un):
+            msg = "ชื่อผู้ใช้นี้ถูกใช้แล้ว"
+        else:
+            add("rolereq", {k: request.form.get(k, "").strip() for k in ("rb", "rank", "pos", "uname", "pw")})
+            msg = "ok"
+    b = '<div class="ok">ส่งเรียบร้อย</div>' if msg == "ok" else ('<div class="err">%s</div>' % e(msg) if msg else "")
+    b += '<div class="card"><form method="post">%s%s%s%s%s<button class="btn">ส่ง</button></form></div>' % (inp("rb", "ชื่อ Roblox"), inp("rank", "ยศ"), inp("pos", "ตำแหน่ง"), inp("uname", "ชื่อผู้ใช้ที่ต้องการ"), inp("pw", "รหัสผ่าน", typ="password"))
+    u = cur()
+    if top(u):
+        b += "<h3>คำขอที่รออนุมัติ</h3>"
+        for d in rows("rolereq"):
+            b += '<div class="card">%s | %s | %s %s %s</div>' % (e(d["rb"]), e(d["rank"]), e(d["pos"]), fm("/rolereq/ok/%s" % d["id"], "", "อนุมัติ", False, "sm"), fm("/del/%s" % d["id"], "", "ไม่อนุมัติ", False, "sm r"))
+    return page(CHN[10], b)
+
+
+@app.route("/rolereq/ok/<int:i>", methods=["POST"])
+def rolereq_ok(i):
+    d = one(i, "rolereq")
+    if not top(cur()) or not d:
+        return deny()
+    add("user", {"uname": d["uname"], "pw": d["pw"], "rb": d["rb"], "role": "exec", "title": (d["rank"] + " " + d["pos"]).strip(), "sub": "", "st": [], "avatar": "", "bio": ""}, "")
+    delete(i)
+    return back()
+
+
+@app.route("/panel")
+def panel():
+    u = cur()
+    if not u:
+        return redirect("/menu")
+    t = []
+    r = u["role"]
+    if mgr(u) or r == "staff":
+        t.append(("/roster", "รายชื่อเจ้าหน้าที่" if r == "staff" else "รายชื่อผู้ควบคุมฝ่ายและเจ้าหน้าที่", "👥"))
+    if top(u):
+        t += [("/queue/adm", "ใบสมัครธุรการ", "🗂"), ("/queue/inv", "ใบสมัครสืบสวนฯ", "🔎"), ("/queue/lead", "ใบสมัครผู้ควบคุมฝ่ายและบริหาร", "🎖"), ("/sreqs", "คำขอบัญชีเจ้าหน้าที่", "🪪"), ("/former", "รายชื่ออดีต", "📜"), ("/rolereq", "คำขอโรลบริหาร", "🛡"), ("/accounts", "ตั้งบัญชีผู้ควบคุมฝ่ายและบริหาร", "🔑"), ("/chat/app:adm", "แชทผู้สมัครธุรการ", "💬"), ("/chat/app:inv", "แชทผู้สมัครสืบสวนฯ", "💬"), ("/chat/app:lead", "แชทผู้สมัครผู้ควบคุมฝ่าย/บริหาร", "💬"), ("/annc/adm", "ประกาศผู้สมัครธุรการ", "📣"), ("/annc/inv", "ประกาศผู้สมัครสืบสวนฯ", "📣"), ("/annc/lead", "ประกาศผู้สมัครบริหาร", "📣"), ("/review", "รีวิว/ร้องเรียน", "⚠️"), ("/chat/susp", "แชทผู้ถูกพักราชการ", "⛔")]
+    if lead(u):
+        d = u["dept"]
+        t += [("/queue/" + d, "ใบสมัครของฝ่าย", "🗂"), ("/sreqs", "คำขอบัญชีเจ้าหน้าที่", "🪪"), ("/chat/app:" + d, "แชทผู้สมัครของฝ่าย", "💬"), ("/annc/" + d, "ประกาศถึงผู้สมัคร", "📣"), ("/review", "รีวิว/ร้องเรียน", "⚠️"), ("/chat/susp", "แชทผู้ถูกพักราชการ", "⛔")]
+    if r == "admin":
+        t += [("/toggles", "เปิดปิดช่องต่างๆ", "🎚"), ("/alerts", "ประกาศแจ้งเตือน", "🖼"), ("/laws", "ข้อกฎหมาย", "⚖️"), ("/snmgr", "จัดการสถานะประจำวัน", "🏷"), ("/rbusers", "รายชื่อผู้เข้าสู่ระบบเว็บไซต์", "🌐"), ("/backup", "ดาวน์โหลดไฟล์สำรอง", "💾")]
+    t += [("/rules", "ระเบียบต่างๆ", "📘"), ("/stats", "สถิติผู้สมัคร", "📊")]
+    if r != "admin":
+        t += [("/profile", "จัดการโปรไฟล์", "👤"), ("/friends", "เพื่อน", "🤝")]
+    t.append(("/logout", "ออกจากระบบ", "🚪"))
+    return page("แผงจัดการ", '<div class="card">%s <b>%s</b></div>' % (e(rank(u)), e(u["rb"])) + tiles(t))
+
+
+def can_status(a, t):
+    if a["id"] == t["id"] and a["role"] != "admin":
+        return False
+    r, tr = a["role"], t["role"]
+    if r == "admin":
+        return tr != "admin"
+    if r == "exec":
+        return tr in ("head", "deputy", "assist", "staff")
+    if r in ("director", "vice", "assist"):
+        return tr in ("head", "deputy")
+    if r in ("head", "deputy"):
+        return tr == "staff" and t["dept"] == a["dept"]
+    return False
+
+
+def can_del(a, t):
+    if a["id"] == t["id"]:
+        return False
+    if a["role"] == "admin":
+        return t["role"] != "admin"
+    if a["role"] in TOP:
+        return t["role"] in ("head", "deputy", "staff")
+    if lead(a):
+        return t["role"] == "staff" and t["dept"] == a["dept"]
+    return False
+
+
+def urow(a, t):
+    chips = "".join('<span class="chip">%s</span>' % e(s) for s in t.get("st", []))
+    b = '<div class="card"><a href="/user/%s"><b>%s</b></a> <span class="mut">%s%s</span><div>%s</div>' % (t["id"], e(t["rb"]), e(rank(t)), (" - " + SUBS[t["sub"]]) if t.get("sub") in SUBS else "", chips)
+    if can_status(a, t):
+        cb = "".join('<label><input type="checkbox" name="st" value="%s" %s> %s</label><br>' % (e(s), "checked" if s in t.get("st", []) else "", e(s)) for s in sn_names())
+        b += "<details><summary>สถานะ</summary>%s</details>" % fm("/status/%s" % t["id"], cb, "บันทึกสถานะ", False, "sm")
+    if can_del(a, t):
+        if t["role"] == "staff" and mgr(a):
+            mv = '<select name="to"><option value="adm">ฝ่ายธุรการ</option><option value="case">ฝ่ายพิจารณาคดีและคำร้อง</option><option value="inv">ฝ่ายสืบสวนสอบสวน</option></select>'
+            b += "<details><summary>ย้ายฝ่าย</summary>%s</details>" % fm("/move/%s" % t["id"], mv, "ส่ง", False, "sm")
+        b += "<details><summary>แก้ไข</summary>%s</details>" % fm("/uedit/%s" % t["id"], inp("rb", "ชื่อ Roblox", 0, t["rb"]), "บันทึก", False, "sm")
+        if t["role"] == "staff":
+            b += fm("/udel/%s" % t["id"], "", "ลบ", False, "sm r")
+        else:
+            rs = inp("reason", "เหตุผลที่ลบ (พิมพ์เอง)") + inp("start", "วันที่เริ่มทำงาน (พิมพ์เอง)") + inp("end", "วันที่หยุดทำงาน (พิมพ์เอง)")
+            b += "<details><summary>ลบ</summary>%s</details>" % fm("/udel/%s" % t["id"], rs, "ยืนยันลบ", False, "sm r")
+    return b + "</div>"
+
+
+@app.route("/roster")
+def roster():
+    u = cur()
+    if not u:
+        return deny()
+    us = rows("user")
+    b = ""
+    if u["role"] == "staff":
+        for t in us:
+            if t["id"] == u["id"]:
+                b += urow(u, t)
+        return page("รายชื่อของฉัน", b)
+    if not mgr(u):
+        return deny()
+    if top(u):
+        ex = [t for t in us if t["role"] in TOP]
+        b += "<h3>คณะบริหาร</h3>" + "".join(urow(u, t) for t in ex)
+    for d in ("adm", "inv"):
+        if not top(u) and u["dept"] != d:
+            continue
+        mem = [t for t in us if t["dept"] == d]
+        b += "<h2>%s</h2>" % e(DEPTS[d])
+        for t in [x for x in mem if x["role"] == "head"] + [x for x in mem if x["role"] == "deputy"]:
+            b += urow(u, t)
+        if d == "adm":
+            b += "<h3>สมาชิก</h3>" + "".join(urow(u, t) for t in mem if t["role"] == "staff")
+        else:
+            for sb in ("case", "inv"):
+                b += "<h3>%s</h3>" % e(SUBS[sb]) + "".join(urow(u, t) for t in mem if t["role"] == "staff" and t.get("sub") == sb)
+        b += "<details><summary>+ เพิ่มสมาชิก</summary>%s</details>" % fm("/uadd/" + d, inp("rb", "ชื่อ Roblox") + ('<label>ฝ่ายย่อย</label><select name="sub"><option value="case">ฝ่ายพิจารณาคดีและคำร้อง</option><option value="inv">ฝ่ายสืบสวนสอบสวน</option></select>' if d == "inv" else ""), "เพิ่ม")
+    return page("รายชื่อ", b)
+
+
+@app.route("/uadd/<d>", methods=["POST"])
+def uadd(d):
+    u = cur()
+    if d not in ("adm", "inv") or not mgr(u) or (lead(u) and u["dept"] != d):
+        return deny()
+    rb = request.form.get("rb", "").strip()
+    if rb:
+        add("user", {"uname": "m_" + secrets.token_hex(4), "pw": "", "rb": rb, "role": "staff", "sub": request.form.get("sub", "") if d == "inv" else "", "st": [], "avatar": "", "bio": ""}, d)
+    return back()
+
+
+def target(i):
+    a = cur()
+    t = one(i, "user")
+    return a, t
+
+
+@app.route("/status/<int:i>", methods=["POST"])
+def status(i):
+    a, t = target(i)
+    if not a or not t or not can_status(a, t):
+        return deny()
+    sel = [x for x in request.form.getlist("st") if x in sn_names()]
+    upd(i, st=sel)
+    return back()
+
+
+@app.route("/move/<int:i>", methods=["POST"])
+def move(i):
+    a, t = target(i)
+    if not a or not t or not can_del(a, t) or not mgr(a):
+        return deny()
+    to = request.form.get("to")
+    if to not in ("adm", "case", "inv"):
+        return deny()
+    upd(i, sub="" if to == "adm" else to, _dept="adm" if to == "adm" else "inv")
+    return back()
+
+
+@app.route("/uedit/<int:i>", methods=["POST"])
+def uedit(i):
+    a, t = target(i)
+    if not a or not t or not can_del(a, t):
+        return deny()
+    if request.form.get("rb", "").strip():
+        upd(i, rb=request.form["rb"].strip())
+    return back()
+
+
+@app.route("/udel/<int:i>", methods=["POST"])
+def udel(i):
+    a, t = target(i)
+    if not a or not t or not can_del(a, t):
+        return deny()
+    if t["role"] != "staff":
+        f = request.form
+        if not (f.get("reason", "").strip() and f.get("start", "").strip() and f.get("end", "").strip()):
+            return deny("ต้องกรอกเหตุผล วันที่เริ่ม และวันที่หยุดทำงาน")
+        add("former", {"rank": rank(t), "rb": t["rb"], "start": f["start"], "end": f["end"], "reason": f["reason"]})
+    delete(i)
+    return back()
+
+
+@app.route("/accounts", methods=["GET", "POST"])
+def accounts():
+    u = cur()
+    if not top(u):
+        return deny()
+    msg = ""
+    opts = ["director", "vice", "assist", "exec", "head", "deputy"] if u["role"] == "admin" else ["head", "deputy"]
+    if request.method == "POST":
+        f = request.form
+        un = f.get("uname", "").strip()
+        ro = f.get("role")
+        if ro not in opts or not un or not f.get("pw") or uname_taken(un):
+            msg = "ข้อมูลไม่ถูกต้องหรือชื่อผู้ใช้ซ้ำ"
+        else:
+            dp = f.get("dept", "adm") if ro in ("head", "deputy") else ""
+            add("user", {"uname": un, "pw": f["pw"], "rb": f.get("rb", "").strip(), "role": ro, "sub": "", "st": [], "avatar": "", "bio": ""}, dp)
+            msg = "ok"
+    b = '<div class="ok">เพิ่มบัญชีแล้ว</div>' if msg == "ok" else ('<div class="err">%s</div>' % e(msg) if msg else "")
+    ro = "".join('<option value="%s">%s</option>' % (o, ROLES[o]) for o in opts)
+    b += '<div class="card"><form method="post">%s%s%s<label>ตำแหน่ง</label><select name="role">%s</select><label>ฝ่าย (สำหรับผู้ควบคุมฝ่าย)</label><select name="dept"><option value="adm">ธุรการ</option><option value="inv">สืบสวนสอบสวนและพิจารณาคดี</option></select><button class="btn">เพิ่มบัญชี</button></form></div>' % (inp("uname", "ชื่อผู้ใช้"), inp("pw", "รหัสผ่าน"), inp("rb", "ชื่อ Roblox"), ro)
+    b += "<h3>บัญชีทั้งหมด</h3>"
+    for t in rows("user"):
+        if t["role"] != "staff":
+            b += urow(u, t)
+    return page("จัดการบัญชี", b)
+
+
+@app.route("/sreqs")
+def sreqs():
+    u = cur()
+    if not mgr(u):
+        return deny()
+    b = ""
+    for d in rows("sreq"):
+        if top(u) or d["dept"] == u["dept"]:
+            b += '<div class="card">%s | %s | %s %s %s</div>' % (e(d["rb"]), e(d["uname"]), e(SUBS.get(d["sub"], "ฝ่ายธุรการ")), fm("/sreq/ok/%s" % d["id"], "", "อนุมัติ", False, "sm"), fm("/sreq/no/%s" % d["id"], "", "ไม่อนุมัติ", False, "sm r"))
+    return page("คำขอบัญชีเจ้าหน้าที่", b or "ไม่มีคำขอ")
+
+
+@app.route("/sreq/<act>/<int:i>", methods=["POST"])
+def sreq_act(act, i):
+    u = cur()
+    d = one(i, "sreq")
+    if not mgr(u) or not d or (lead(u) and u["dept"] != d["dept"]):
+        return deny()
+    if act == "ok":
+        add("user", {"uname": d["uname"], "pw": d["pw"], "rb": d["rb"], "role": "staff", "sub": "" if d["sub"] == "adm" else d["sub"], "st": [], "avatar": "", "bio": ""}, d["dept"])
+    delete(i)
+    return back()
+
+
+@app.route("/queue/<d>")
+def queue(d):
+    u = cur()
+    if d not in DEPTS or not (top(u) or (lead(u) and u["dept"] == d and d != "lead")):
+        return deny()
+    b = ""
+    sts = LST if d == "lead" else AST
+    for x in reversed(rows("app", d)):
+        v = "".join("<div><b>%s:</b> %s</div>" % (e(z["label"]), imgs(z["val"]) if z["type"] == "image" else e(z["val"])) for z in x["vals"])
+        c = '<div class="card"><b>%s</b> <span class="mut">%s</span>%s' % (e(x["rb"]), e(x["ts"]), v)
+        if not x.get("approved"):
+            c += fm("/app/ok/%s" % x["id"], "", "อนุมัติ", False, "sm") + fm("/app/no/%s" % x["id"], "", "ไม่อนุมัติ", False, "sm r")
+        else:
+            so = "".join('<option %s>%s</option>' % ("selected" if s == x.get("status") else "", e(s)) for s in sts)
+            c += "<div>สถานะ: <b>%s</b></div>" % e(x.get("status"))
+            c += fm("/app/st/%s" % x["id"], '<select name="s">%s</select>' % so, "อัปเดตสถานะผู้สมัคร", False, "sm")
+            if x.get("status") == "เป็นเจ้าหน้าที่แล้ว" and d != "lead":
+                c += fm("/app/staff/%s" % x["id"], "", "เพิ่มเข้าทะเบียนฝ่ายและลบผู้สมัคร", False, "sm")
+                try:
+                    if datetime.now() - datetime.strptime(x.get("sts", now()), "%Y-%m-%d %H:%M:%S") > timedelta(days=3):
+                        c += '<div class="err">เกิน 3 วันแล้ว ควรเพิ่มเข้าทะเบียน</div>'
+                except Exception:
+                    pass
+            c += fm("/app/no/%s" % x["id"], "", "ลบ", False, "sm r")
+        b += c + "</div>"
+    return page("ใบสมัคร - " + DEPTS[d], b or "ไม่มีใบสมัคร")
+
+
+@app.route("/app/<act>/<int:i>", methods=["POST"])
+def app_act(act, i):
+    u = cur()
+    x = one(i, "app")
+    if not x or not (top(u) or (lead(u) and u["dept"] == x["dept"] and x["dept"] != "lead")):
+        return deny()
+    if act == "ok":
+        upd(i, approved=1, status="สมัครผ่านแล้ว" if x["dept"] == "lead" else "สมัครเรียบร้อย")
+    elif act == "st":
+        s = request.form.get("s")
+        upd(i, status=s, sts=now())
+    elif act == "staff" and x["dept"] != "lead":
+        add("user", {"uname": "m_" + secrets.token_hex(4), "pw": "", "rb": x["rb"], "role": "staff", "sub": "case" if x["dept"] == "inv" else "", "st": [], "avatar": "", "bio": ""}, x["dept"])
+        delete(i)
+    elif act == "no":
+        delete(i)
+    return back()
+
+
+@app.route("/annc/<d>", methods=["GET", "POST"])
+def annc(d):
+    u = cur()
+    if d not in DEPTS or not (top(u) or (lead(u) and u["dept"] == d and d != "lead")):
+        return deny()
+    msg = ""
+    if request.method == "POST":
+        add("msg", {"name": who(), "title": request.form.get("title", ""), "text": request.form.get("text", ""), "imgs": saveimgs(), "ann": 1}, "app:" + d)
+        msg = '<div class="ok">ประกาศแล้ว</div>'
+    return page("ประกาศผู้สมัคร", msg + '<div class="card"><form method="post" enctype="multipart/form-data">%s%s%s<button class="btn">ประกาศ</button></form></div>' % (inp("title", "หัวข้อ"), inp("text", "รายละเอียด", 1), fileinp()))
+
+
+def who():
+    u = cur()
+    if u:
+        return u["rb"] + " (" + rank(u) + ")"
+    a = applicant()
+    return a["rb"] if a else "?"
+
+
+def friends_ok(a, b):
+    return any(x.get("state") == "ok" and {str(x["a"]), str(x["b"])} == {str(a), str(b)} for x in rows("friend"))
+
+
+def chat_ok(ch):
+    u = cur()
+    k, _, v = ch.partition(":")
+    if k == "susp":
+        return bool(u) and (("พักราชการ" in u.get("st", [])) or mgr(u))
+    if k == "app":
+        a = applicant()
+        if a and a["dept"] == v:
+            return True
+        return bool(u) and (top(u) or (lead(u) and u["dept"] == v))
+    if k == "dm" and u and u["id"]:
+        p = v.split("-")
+        return len(p) == 2 and str(u["id"]) in p and friends_ok(p[0], p[1])
+    return False
+
+
+def chatbox(ch):
+    return '<div id="cb" class="cb"></div><form id="cf" class="cf"><input id="ct" type="text" placeholder="พิมพ์ข้อความ" autocomplete="off"><input type="file" id="ci" accept="image/*" multiple><button class="btn">ส่ง</button></form><script>var CH="%s";%s</script>' % (e(ch), CHATJS)
+
+
+@app.route("/chat/<ch>")
+def chat(ch):
+    if not chat_ok(ch):
+        return deny()
+    nm = {"susp": "แชทผู้ถูกพักราชการ", "app": "แชทผู้สมัคร", "dm": "แชทเพื่อน"}[ch.split(":")[0]]
+    extra = ""
+    u = cur()
+    if u and "พักราชการ" in u.get("st", []):
+        extra = '<div class="err">คุณอยู่ในสถานะพักราชการ ใช้งานได้เฉพาะแชทนี้</div><a class="sm" href="/logout">ออกจากระบบ</a>'
+    return page(nm + (" - " + DEPTS.get(ch.partition(":")[2], "") if ch.startswith("app:") else ""), extra + chatbox(ch))
+
+
+@app.route("/chat/<ch>/poll")
+def chat_poll(ch):
+    if not chat_ok(ch):
+        return jsonify(msgs=[])
+    after = int(request.args.get("after", 0) or 0)
+    ms = [{"id": m["id"], "name": m["name"], "text": m.get("text", ""), "title": m.get("title", ""), "imgs": m.get("imgs", []), "ann": m.get("ann", 0), "ts": m["ts"]} for m in rows("msg", ch, lambda z: z["id"] > after)]
+    st = ""
+    a = applicant()
+    if a:
+        x = one(a["id"], "app")
+        st = x.get("status", "") if x else ""
+    return jsonify(msgs=ms[-200:], status=st)
+
+
+@app.route("/chat/<ch>/send", methods=["POST"])
+def chat_send(ch):
+    if not chat_ok(ch):
+        return jsonify(ok=0)
+    t = request.form.get("text", "").strip()
+    im = saveimgs()
+    if t or im:
+        add("msg", {"name": who(), "text": t, "imgs": im}, ch)
+    return jsonify(ok=1)
+
+
+@app.route("/myapp")
+def myapp():
+    a = applicant()
+    if not a:
+        return deny()
+    b = '<div class="card">สถานะของฉัน: <b id="stt">%s</b></div>' % e(a.get("status"))
+    b += "<details><summary>ประกาศจากผู้อำนวยการ</summary>" + "".join('<div class="card"><b>%s</b><div class="pre">%s</div>%s</div>' % (e(d["title"]), e(d.get("text", "")), imgs(d.get("imgs"))) for d in reversed(rows("news"))) + "</details>"
+    return page("ห้องผู้สมัคร", b + chatbox("app:" + a["dept"]))
+
+
+@app.route("/profile", methods=["GET", "POST"])
+def profile():
+    u = cur()
+    if not u or u["role"] == "admin":
+        return deny()
+    if request.method == "POST":
+        im = saveimgs("avatar")
+        kw = {"bio": request.form.get("bio", "")[:50]}
+        if im:
+            kw["avatar"] = im[0]
+        upd(u["id"], **kw)
+        return redirect("/profile")
+    u = one(u["id"])
+    b = '<div class="card">%s<br><b>%s</b> <span class="mut">%s</span><form method="post" enctype="multipart/form-data">%s%s<button class="btn">ตกลง</button></form></div>' % ('<img class="th" src="%s">' % e(u["avatar"]) if u.get("avatar") else "", e(u["rb"]), e(rank(u)), fileinp("avatar", "เปลี่ยนรูปโปรไฟล์ (เลือกจากคลังรูปภาพ)"), '<label>ข้อความหน้าโปรไฟล์ (ไม่เกิน 50 ตัวอักษร)</label><input name="bio" maxlength="50" value="%s">' % e(u.get("bio", "")))
+    return page("จัดการโปรไฟล์", b)
+
+
+@app.route("/user/<int:i>")
+def user_view(i):
+    a = cur()
+    t = one(i, "user")
+    if not a or not t:
+        return deny()
+    b = '<div class="card">%s<br><b>%s</b> <span class="mut">%s</span><div class="pre">%s</div>' % ('<img class="th" src="%s">' % e(t["avatar"]) if t.get("avatar") else "", e(t["rb"]), e(rank(t)), e(t.get("bio", "")))
+    if a["id"] != t["id"] and a["role"] != "admin":
+        b += fm("/friend/add/%s" % i, "", "เพิ่มเพื่อน", False, "sm")
+    return page("โปรไฟล์", b + "</div>")
+
+
+@app.route("/friend/<act>/<int:i>", methods=["POST"])
+def friend(act, i):
+    u = cur()
+    if not u or not u["id"]:
+        return deny()
+    if act == "add":
+        if not any({str(x["a"]), str(x["b"])} == {str(u["id"]), str(i)} for x in rows("friend")):
+            add("friend", {"a": u["id"], "b": i, "state": "pending"})
+    elif act == "ok":
+        for x in rows("friend", f=lambda z: z["id"] == i and str(z["b"]) == str(u["id"])):
+            upd(i, state="ok")
+    return back() if request.form.get("next") else jsonify(ok=1)
+
+
+@app.route("/notif")
+def notif():
+    u = cur()
+    if not u or not u["id"]:
+        return jsonify([])
+    out = []
+    for x in rows("friend", f=lambda z: z.get("state") == "pending" and str(z["b"]) == str(u["id"])):
+        s = one(x["a"], "user")
+        out.append({"id": x["id"], "name": s["rb"] if s else "?"})
+    return jsonify(out)
+
+
+@app.route("/friends")
+def friends():
+    u = cur()
+    if not u or not u["id"]:
+        return deny()
+    b = ""
+    for x in rows("friend", f=lambda z: z.get("state") == "ok" and str(u["id"]) in (str(z["a"]), str(z["b"]))):
+        o = x["b"] if str(x["a"]) == str(u["id"]) else x["a"]
+        t = one(o, "user")
+        if t:
+            lo, hi = sorted([int(u["id"]), int(o)])
+            b += '<div class="card"><a href="/user/%s">%s</a> <a class="sm" href="/chat/dm:%d-%d">แชท</a></div>' % (t["id"], e(t["rb"]), lo, hi)
+    return page("เพื่อน", b or "ยังไม่มีเพื่อน")
+
+
+@app.route("/toggles", methods=["GET", "POST"])
+def toggles():
+    u = cur()
+    if not u or u["role"] != "admin":
+        return deny()
+    tog(1)
+    r = rows("tog")[0]
+    if request.method == "POST":
+        n = request.form.get("n")
+        upd(r["id"], **{n: not r.get(n)})
+        return redirect("/toggles")
+    b = ""
+    for n, nm in CHN.items():
+        on = r.get(str(n))
+        b += '<div class="card">%d. %s %s</div>' % (n, e(nm), '<form method="post" style="display:inline"><input type="hidden" name="n" value="%d"><button class="sm">%s</button></form>' % (n, "เปิดอยู่ (กดเพื่อปิด)" if on else "ปิดอยู่ (กดเพื่อเปิด)"))
+    return page("เปิดปิดช่องต่างๆ", b)
+
+
+@app.route("/alerts")
+def alerts():
+    u = cur()
+    if not u or u["role"] != "admin":
+        return deny()
+    b = addbox("alert", "เพิ่มรูปประกาศแจ้งเตือน")
+    for d in rows("alert"):
+        b += '<div class="card">%s %s</div>' % (imgs(d.get("imgs")), ctl(d))
+    return page("ประกาศแจ้งเตือน", b)
+
+
+@app.route("/laws")
+def laws():
+    u = cur()
+    if not u or u["role"] != "admin":
+        return deny()
+    b = addbox("lawcat", "เพิ่มหมวดหมู่")
+    for c in rows("lawcat"):
+        b += "<details><summary>%s</summary>%s%s" % (e(c["title"]), ctl(c), addbox("law", "เพิ่มหัวข้อย่อย", "", str(c["id"])))
+        for l in rows("law", f=lambda z: z.get("cat") == str(c["id"])):
+            b += '<div class="card"><b>%s</b><div class="pre">%s</div>%s</div>' % (e(l["title"]), e(l.get("text", "")), ctl(l))
+        b += "</details>"
+    return page("ข้อกฎหมาย", b)
+
+
+@app.route("/snmgr")
+def snmgr():
+    u = cur()
+    if not u or u["role"] != "admin":
+        return deny()
+    b = addbox("sn", "เพิ่มสถานะ")
+    b += "<table>" + "".join("<tr><td>%s</td><td>%s</td></tr>" % (e(d["name"]), ctl(d)) for d in rows("sn")) + "</table>"
+    return page("จัดการสถานะประจำวัน", b)
+
+
+@app.route("/rbusers")
+def rbusers():
+    u = cur()
+    if not u or u["role"] != "admin":
+        return deny()
+    b = "".join('<div class="card">%s <span class="mut">%s</span> %s</div>' % (e(d["name"]), e(d["ts"]), fm("/rbdel/%s" % d["id"], "", "ลบ", False, "sm r")) for d in rows("rbuser"))
+    return page("รายชื่อผู้เข้าสู่ระบบเว็บไซต์", b or "ยังไม่มี")
+
+
+@app.route("/rbdel/<int:i>", methods=["POST"])
+def rbdel(i):
+    u = cur()
+    d = one(i, "rbuser")
+    if not u or u["role"] != "admin" or not d:
+        return deny()
+    add("rbban", {"name": d["name"]})
+    delete(i)
+    return back()
+
+
+@app.route("/backup")
+def backup():
+    u = cur()
+    if not u or u["role"] != "admin":
+        return deny()
+    fn = os.path.join(BK, "download_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".json")
+    with open(fn, "w", encoding="utf-8") as f:
+        json.dump(dump(), f, ensure_ascii=False)
+    return send_file(fn, as_attachment=True)
+
+
+init()
+threading.Thread(target=backup_loop, daemon=True).start()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=PORT, debug=False, threaded=True)
