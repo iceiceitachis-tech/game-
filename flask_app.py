@@ -1,5 +1,5 @@
-ADMIN_USER = "1892"
-ADMIN_PASS = "12348329"
+ADMIN_USER = "1234"
+ADMIN_PASS = "12345678"
 SECRET_KEY = "change-this-secret-key"
 LOGO = "https://i.postimg.cc/nzR1sLqp/inbound802808668939009025.png"
 PORT = 5000
